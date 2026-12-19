@@ -9,6 +9,7 @@ Usage:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import argparse
 import json
 import re
@@ -46,17 +47,16 @@ def main():
                     ids.append(tok)
                     break
 
-    for ex_id in ids:
+    def _inspect(ex_id: str) -> str:
+        lines: list[str] = []
         try:
             data = _beaker_json(["experiment", "get", ex_id])
             ex = data[0] if isinstance(data, list) else data
         except Exception as e:  # noqa: BLE001
-            print(f"{ex_id}: ERROR {e}")
-            continue
+            return f"{ex_id}: ERROR {e}"
         name = ex.get("name", "?")
         jobs = ex.get("jobs") or []
         statuses = []
-        hosts = []
         for j in jobs:
             st = j.get("status") or {}
             if st.get("exited"):
@@ -68,22 +68,29 @@ def main():
                 statuses.append("running")
             else:
                 statuses.append("queued")
-            if j.get("node"):
-                hosts.append(j["node"])
         st_summary = ",".join(sorted(set(statuses))) if statuses else "unknown"
-        print(f"{ex_id} | {name:42s} | {st_summary:14s} | n_jobs={len(jobs)}")
-
+        lines.append(f"{ex_id} | {name:44s} | {st_summary:16s} | n_jobs={len(jobs)}")
         if any(s.startswith("exit(") for s in statuses):
             txt = _logs(ex_id)
             m_tune = re.findall(r"TUNE_SUMMARY\s+(\{[^\n]+\})", txt)
             if m_tune:
-                print(f"   TUNE: {m_tune[-1]}")
+                lines.append(f"   TUNE: {m_tune[-1]}")
             elif "exit(0)" not in statuses:
-                for pat in (r"OutOfMemoryError[^\n]+", r"RuntimeError:[^\n]+", r"ValueError:[^\n]+", r"AssertionError[^\n]+"):
+                for pat in (
+                    r"OutOfMemoryError[^\n]+",
+                    r"RuntimeError:[^\n]+",
+                    r"ValueError:[^\n]+",
+                    r"AssertionError[^\n]+",
+                ):
                     mm = re.findall(pat, txt)
                     if mm:
-                        print(f"   ERR:  {mm[-1][:220]}")
+                        lines.append(f"   ERR:  {mm[-1][:220]}")
                         break
+        return "\n".join(lines)
+
+    with ThreadPoolExecutor(max_workers=8) as ex_pool:
+        for out_block in ex_pool.map(_inspect, ids):
+            print(out_block, flush=True)
 
 
 if __name__ == "__main__":
