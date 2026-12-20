@@ -65,6 +65,16 @@ def main():
         include_default_evals=False,
     )
     assert cfg.launch is not None
+    # Optional scheduler overrides (e.g. preemptible backfill when an urgent 8N job blocks FIFO)
+    pri_ov = os.environ.get("LAUNCH_PRIORITY", "").strip().lower()
+    if pri_ov:
+        cfg.launch.priority = pri_ov
+    mrt_ov = os.environ.get("LAUNCH_MIN_RUNTIME", "").strip().lower()
+    if mrt_ov in ("0", "none", "null", "false"):
+        cfg.launch.min_runtime = None
+        cfg.launch.preemptible = True
+    elif mrt_ov:
+        cfg.launch.min_runtime = mrt_ov
     # Override BeakerLaunchConfig.launch default follow=True to non-blocking follow=False
     cfg.launch.step_soft_timeout = None
     cfg.launch.step_timeout = None
