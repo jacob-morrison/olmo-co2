@@ -35,8 +35,8 @@ def main():
     sys.path.insert(0, str(TELEM_DIR))
     sys.path.insert(0, str(OLMO_CORE_ROOT / "src"))
 
-    if script_name == "calibration_staircase":
-        mod = importlib.import_module("calibration_staircase")
+    if script_name in ("calibration_staircase", "fault_restart_launch", "moe_tune_sweep_launch"):
+        mod = importlib.import_module(script_name)
         mod._launch(run_name, cluster, follow=False)
         return
 
