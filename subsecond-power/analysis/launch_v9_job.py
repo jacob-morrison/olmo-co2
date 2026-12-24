@@ -50,6 +50,7 @@ def main():
         cluster=cluster,
         overrides=overrides,
     )
+    ws_ov = os.environ.get("LAUNCH_WORKSPACE", "").strip()
     cfg = build_config(
         cli_ctx,
         global_batch_size=mod.GLOBAL_BATCH_SIZE,
@@ -60,7 +61,7 @@ def main():
         trainer_config_builder=mod.build_trainer_config,
         finalize_config=mod.finalize_config,
         beaker_image=mod.BEAKER_IMAGE,
-        beaker_workspace=mod.WORKSPACE,
+        beaker_workspace=ws_ov or mod.WORKSPACE,
         num_nodes=mod.NUM_NODES,
         include_default_evals=False,
     )
