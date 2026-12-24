@@ -2583,6 +2583,40 @@ def export_run(
     return run_row, node_catalog_rows
 
 
+def _reuse_exported_run(
+    run_id: str,
+    reuse_root: Path,
+    out_root: Path,
+    notes: str,
+    dataset_version: str,
+    prev_runs: pd.DataFrame,
+    prev_nodes: pd.DataFrame,
+) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+    src_run = reuse_root / "runs" / run_id
+    if not (src_run / "run.json").is_file() or not (src_run / "steps.parquet").is_file():
+        return None
+    rmask = prev_runs["run"] == run_id
+    nmask = prev_nodes["run"] == run_id
+    if not rmask.any() or not nmask.any():
+        return None
+    dst_run = out_root / "runs" / run_id
+    if src_run.resolve() != dst_run.resolve():
+        if dst_run.exists():
+            shutil.rmtree(dst_run)
+        dst_run.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(src_run, dst_run)
+    rj = json.loads((dst_run / "run.json").read_text())
+    rj["dataset_version"] = dataset_version
+    rr = prev_runs[rmask].iloc[0].to_dict()
+    if notes:
+        rr["notes"] = notes
+        rj["summary"]["notes"] = notes
+    (dst_run / "run.json").write_text(json.dumps(rj, indent=2, default=str))
+    nrs = prev_nodes[nmask].to_dict(orient="records")
+    print(f"reused   {dataset_version} {run_id:34s}: {len(nrs)}N  (from {reuse_root.name})", flush=True)
+    return rr, nrs
+
+
 def _export_run_worker(job: tuple[str, Path, Path, dict[str, dict[str, str]], str, str, bool]):
     run_id, raw_dir, out_root, rack_map, notes, dataset_version, anonymize = job
     return export_run(
@@ -2601,18 +2635,41 @@ def main():
     ap.add_argument("out_root", type=Path)
     ap.add_argument("--rack-map", type=Path, required=True)
     ap.add_argument("--workers", type=int, default=1)
+    ap.add_argument("--reuse-from", type=Path, default=None, help="Reuse already-exported runs from this export root")
+    ap.add_argument(
+        "--merge-existing",
+        action="store_true",
+        help="Preserve existing runs already in out_root/catalog and add/update only --run specs",
+    )
     ap.add_argument("--dataset-version", type=str, default="v9")
     ap.add_argument("--anonymize", action="store_true", help="Pseudonymize hostnames/racks and strip internal IDs")
     ap.add_argument("--run", action="append", required=True, help="RUN_ID=RAW_RUN_DIR[::NOTES]")
     args = ap.parse_args()
 
+    if args.anonymize and (args.reuse_from is not None or args.merge_existing):
+        ap.error("--anonymize cannot be combined with --reuse-from or --merge-existing")
+
     rack_map = load_rack_map(args.rack_map)
+    prev_runs = pd.DataFrame()
+    prev_nodes = pd.DataFrame()
+    if args.reuse_from is not None and (args.reuse_from / "catalog" / "runs.parquet").is_file():
+        prev_runs = pd.read_parquet(args.reuse_from / "catalog" / "runs.parquet")
+        prev_nodes = pd.read_parquet(args.reuse_from / "catalog" / "nodes.parquet")
+
     ordered_ids: list[str] = []
+    reused_map: dict[str, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
     jobs = []
     for spec in args.run:
         left, _, notes = spec.partition("::")
         run_id, raw_dir_s = left.split("=", 1)
         ordered_ids.append(run_id)
+        if args.reuse_from is not None and not prev_runs.empty:
+            reused = _reuse_exported_run(
+                run_id, args.reuse_from, args.out_root, notes, args.dataset_version, prev_runs, prev_nodes
+            )
+            if reused is not None:
+                reused_map[run_id] = reused
+                continue
         jobs.append((run_id, Path(raw_dir_s), args.out_root, rack_map, notes, args.dataset_version, args.anonymize))
 
     # When anonymizing across multiple runs, run serially with one shared Anonymizer so node IDs stay consistent!
@@ -2629,10 +2686,34 @@ def main():
             )
             exported_map[run_id] = (rr, nrs)
 
+    combined_map: dict[str, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
+    final_ids: list[str] = []
+    if args.merge_existing and (args.out_root / "catalog" / "runs.parquet").is_file():
+        cur_runs = pd.read_parquet(args.out_root / "catalog" / "runs.parquet")
+        cur_nodes = pd.read_parquet(args.out_root / "catalog" / "nodes.parquet")
+        updated_set = set(ordered_ids)
+        for _, cur_rr in cur_runs.iterrows():
+            rid = str(cur_rr["run"])
+            if rid in updated_set:
+                continue
+            if not (args.out_root / "runs" / rid / "steps.parquet").is_file():
+                continue
+            nrs = cur_nodes[cur_nodes["run"] == rid].to_dict(orient="records")
+            combined_map[rid] = (cur_rr.to_dict(), nrs)
+            final_ids.append(rid)
+
+    for rid in ordered_ids:
+        combined_map[rid] = reused_map[rid] if rid in reused_map else exported_map[rid]
+        if rid not in final_ids:
+            final_ids.append(rid)
+
+    if args.merge_existing:
+        final_ids = sorted(final_ids)
+
     run_rows = []
     node_rows = []
-    for rid in ordered_ids:
-        rr, nrs = exported_map[rid]
+    for rid in final_ids:
+        rr, nrs = combined_map[rid]
         run_rows.append(rr)
         node_rows.extend(nrs)
 

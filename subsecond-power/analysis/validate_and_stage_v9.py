@@ -34,6 +34,7 @@ REQUIRED_TABLES = [
 OPTIONAL_TABLES = ["collectives"]
 
 KNOWN_BROKEN_BMC_NODES = {
+    "holmes-cs-aus-497.reviz.ai2.in",
     "holmes-cs-aus-506.reviz.ai2.in",
     "holmes-cs-aus-526.reviz.ai2.in",
     "holmes-cs-aus-533.reviz.ai2.in",

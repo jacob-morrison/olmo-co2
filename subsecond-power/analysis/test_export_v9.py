@@ -124,3 +124,27 @@ def test_exact_steady_step_masking_and_multi_ramps():
     assert np.isclose(ramps["ramp_20ms_p99_kw_s"], 1.0, atol=1e-3)
     assert np.isclose(ramps["ramp_100ms_p99_kw_s"], 1.0, atol=1e-3)
     assert np.isclose(ramps["ramp_1s_p99_kw_s"], 1.0, atol=1e-3)
+
+
+def test_reuse_exported_run(tmp_path: Path):
+    import json
+    from export_dataset_v9 import _reuse_exported_run, write_parquet
+
+    src_root = tmp_path / "src"
+    dst_root = tmp_path / "dst"
+    rdir = src_root / "runs" / "r1"
+    rdir.mkdir(parents=True)
+    write_parquet(pd.DataFrame({"run": ["r1"], "node": ["n1"], "step": [1]}), "steps", rdir / "steps.parquet")
+    (rdir / "run.json").write_text(json.dumps({"dataset_version": "v9", "summary": {"run": "r1", "notes": "old"}}))
+    prev_runs = pd.DataFrame([{"run": "r1", "notes": "old", "num_nodes": 1}])
+    prev_nodes = pd.DataFrame([{"run": "r1", "node": "n1"}])
+
+    res = _reuse_exported_run("r1", src_root, dst_root, "updated", "v9-dev", prev_runs, prev_nodes)
+    assert res is not None
+    rr, nrs = res
+    assert rr["notes"] == "updated"
+    assert len(nrs) == 1
+    assert (dst_root / "runs" / "r1" / "steps.parquet").is_file()
+    rj = json.loads((dst_root / "runs" / "r1" / "run.json").read_text())
+    assert rj["dataset_version"] == "v9-dev"
+    assert rj["summary"]["notes"] == "updated"
