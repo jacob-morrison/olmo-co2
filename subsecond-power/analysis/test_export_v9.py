@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -9,14 +10,26 @@ import pyarrow.parquet as pq
 import pytest
 
 from analyze_v9_campaign import _mask_table_to_steady_steps, _multi_timescale_ramps
+from validate_and_stage_v9 import sync_campaign_summary_native_mfu
 from export_dataset_v9 import (
     Anonymizer,
     DCMI_CARRYOVER_GUARD_NS,
+    HOLMES_SILICON_COHORT_MAP,
     SCHEMAS,
     StreamingParquetSink,
+    _apply_steady_consensus_and_anomalies,
+    _check_ib_xmit_wait_supported,
+    _classify_holmes_silicon_cohort,
+    _compute_clock_offsets_ms,
+    _compute_native_mfu_pct,
+    _compute_throttle_fractions,
     _contiguous_steady_blocks,
     _dcmi_fresh_ticks_and_se,
     _mask_in_blocks,
+    _mask_weka_procio_rates,
+    _normalize_bmc_sensor_name,
+    _resolve_wall_power_channel,
+    _write_schema_metadata_and_dataset_card,
     normalize_architecture,
     normalize_attn_backend,
     normalize_cluster,
@@ -148,3 +161,189 @@ def test_reuse_exported_run(tmp_path: Path):
     rj = json.loads((dst_root / "runs" / "r1" / "run.json").read_text())
     assert rj["dataset_version"] == "v9-dev"
     assert rj["summary"]["notes"] == "updated"
+
+
+def test_frozen_jupiter_acpi_fallback_to_1s_dcmi():
+    # jupiter-cs-aus-221 pattern: flat 2931 W ACPI with live ~9 kW 1 s DCMI
+    rng = np.random.default_rng(42)
+    wall_acpi = np.full(100, 2931.0)
+    wall_dcmi = 9000.0 + rng.normal(0.0, 250.0, size=100)
+    pw, src, fb = _resolve_wall_power_channel(wall_acpi, wall_dcmi)
+    assert fb is True
+    assert src == "bmc_dcmi_1s"
+    assert np.allclose(pw, wall_dcmi)
+
+    # Healthy Jupiter node: live ACPI stays primary
+    live_acpi = 8950.0 + rng.normal(0.0, 240.0, size=100)
+    pw2, src2, fb2 = _resolve_wall_power_channel(live_acpi, wall_dcmi)
+    assert fb2 is False
+    assert src2 == "acpi_1s"
+    assert np.allclose(pw2, live_acpi)
+
+
+def test_throttle_power_frac_bitmask_fixes_halving_bug():
+    # Simulate 20 Hz polling (50 ms) with 10 Hz counter updates (alternating 0 / 100 ms)
+    n = 40
+    tm = np.arange(n, dtype=np.int64) * 50_000_000
+    cnt = np.repeat(np.arange(n // 2, dtype=np.float64) * 100_000_000.0, 2)
+    mdf = pd.DataFrame(
+        {
+            "clock_event_reasons": np.full(n, 0x0004, dtype=np.int64),
+            "throttle_power_ns": cnt,
+            "throttle_board_limit_ns": cnt,
+        }
+    )
+    out = _compute_throttle_fractions(mdf, tm)
+    assert np.isclose(np.nanmean(out["throttle_power_frac"]), 1.0)
+    assert np.isclose(np.nanmean(out["throttle_board_limit_frac"]), 1.0, atol=1e-2)
+    assert np.isclose(np.nanmean(out["throttle_sw_thermal_frac"]), 0.0)
+
+
+def test_weka_procio_spike_and_pid_drop_masking():
+    idx = pd.Index([0, 1, 2, 3, 4], name="t_mono_ns")
+    rates = {
+        "weka_write_gbps": pd.Series([12.0, 1058.4, 15.0, 42.0, 8.0], index=idx),
+        "weka_read_gbps": pd.Series([0.5, 0.2, 829.1, 0.4, 0.3], index=idx),
+        "weka_wchar_gbps": pd.Series([14.0, 1067.5, 16.0, 44.0, 9.0], index=idx),
+        "weka_rchar_gbps": pd.Series([1.0, 200.0, 15.0, 2.0, 1.0], index=idx),
+    }
+    pids = pd.Series([78, 78, 78, 60, 60], index=idx)  # PID drop at index 3
+    clean = _mask_weka_procio_rates(rates, pids, max_gbps=100.0)
+    assert np.isnan(clean["weka_write_gbps"].loc[1])  # >100 GB/s spike masked
+    assert np.isnan(clean["weka_write_gbps"].loc[3])  # PID drop masked
+    assert np.isclose(clean["weka_write_gbps"].loc[0], 12.0)
+    assert np.isnan(clean["weka_read_gbps"].loc[2])  # >100 GB/s spike masked
+    assert np.isnan(clean["weka_read_gbps"].loc[3])  # PID drop masked
+    assert np.isnan(clean["weka_wchar_gbps"].loc[1])
+
+
+def test_clock_offset_multi_attempt_scoping():
+    # Attempt 2 starts 1,052 seconds after Attempt 1; offsets must stay ~15 ms, not -1,052,000 ms!
+    t1 = 1_700_000_000_000_000_000
+    t2 = t1 + 1_052_317_000_000
+    host_tls = {
+        "n0": {
+            0: [
+                {"event": "train_start", "host_mono_ns": 100, "host_wall_ns": t1},
+                {"event": "clock_sync", "label": "train_start", "round": 0, "host_mono_ns": 110, "host_wall_ns": t1 + 1_000_000},
+                {"event": "train_start", "host_mono_ns": 200, "host_wall_ns": t2},
+                {"event": "clock_sync", "label": "train_start", "round": 0, "host_mono_ns": 210, "host_wall_ns": t2 + 1_000_000},
+            ]
+        },
+        "n1": {
+            8: [
+                {"event": "train_start", "host_mono_ns": 100, "host_wall_ns": t1 + 15_000_000},
+                {"event": "clock_sync", "label": "train_start", "round": 0, "host_mono_ns": 110, "host_wall_ns": t1 + 16_000_000},
+                {"event": "train_start", "host_mono_ns": 200, "host_wall_ns": t2 + 20_000_000},
+                {"event": "clock_sync", "label": "train_start", "round": 0, "host_mono_ns": 210, "host_wall_ns": t2 + 21_000_000},
+            ]
+        },
+    }
+    offs = _compute_clock_offsets_ms(host_tls, "n0")
+    assert offs["n0"] == 0.0
+    assert np.isclose(offs["n1"], 15.0)
+
+
+def test_native_fp8_mfu_and_bmc_retimer_normalization():
+    assert np.isclose(_compute_native_mfu_pct(66.28, "fp8"), 33.14)
+    assert np.isclose(_compute_native_mfu_pct(38.42, "rowwise"), 19.21)
+    assert np.isclose(_compute_native_mfu_pct(50.10, "none"), 50.10)
+    assert np.isnan(_compute_native_mfu_pct(np.nan, "fp8"))
+    assert _normalize_bmc_sensor_name("Retimer Temp") == "ReTimer Temp"
+    assert _normalize_bmc_sensor_name("ReTimer Temp") == "ReTimer Temp"
+    assert _normalize_bmc_sensor_name("Inlet Temp") == "Inlet Temp"
+
+
+def test_steady_edge_anomalies_pre_ckpt_dip_and_async_stall():
+    # Simulate 109.2s steady steps with step 17 (+7.76s pre-ckpt dip before ckpt step 18)
+    # and step 25 (250s > 2.5x async ckpt IO stall overlapping ckpt_total)
+    rows = []
+    for s in range(11, 27):
+        dur = 109.2
+        if s == 17:
+            dur = 116.96
+        elif s == 25:
+            dur = 300.0
+        sm = s * 200_000_000_000
+        em = sm + int(dur * 1e9)
+        rows.append(
+            {
+                "attempt_id": 1,
+                "step": s,
+                "start_mono_ns": sm,
+                "end_mono_ns": em,
+                "dur_s": dur,
+                "is_steady": s not in (18, 19),
+                "is_checkpoint_step": s == 18,
+                "is_eval_step": False,
+                "is_profiler_step": False,
+                "is_outlier_step": False,
+            }
+        )
+    host_steps = {"n0": pd.DataFrame(rows)}
+    host_phases = {
+        "n0": pd.DataFrame(
+            [
+                {"attempt_id": 1, "step": 17, "phase": "ckpt_stage", "start_mono_ns": 17 * 200_000_000_000, "end_mono_ns": 17 * 200_000_000_000 + 6_000_000_000, "dur_ms": 6000.0},
+                {"attempt_id": 1, "step": 25, "phase": "ckpt_total", "start_mono_ns": 25 * 200_000_000_000, "end_mono_ns": 25 * 200_000_000_000 + 310_000_000_000, "dur_ms": 310000.0},
+            ]
+        )
+    }
+    _apply_steady_consensus_and_anomalies(host_steps, host_phases, global_ck_steps={18}, is_calib_run=False)
+    df = host_steps["n0"].set_index("step")
+    assert bool(df.loc[16, "is_steady"]) is True
+    assert pd.isna(df.loc[16, "step_anomaly_flag"])
+    assert bool(df.loc[17, "is_steady"]) is False
+    assert df.loc[17, "step_anomaly_flag"] == "pre_ckpt_dip"
+    assert bool(df.loc[25, "is_steady"]) is False
+    assert df.loc[25, "step_anomaly_flag"] == "async_ckpt_io_stall"
+
+
+def test_hardware_flags_cohorts_ib_xmit_wait_and_metadata_docs(tmp_path: Path):
+    assert len(HOLMES_SILICON_COHORT_MAP) == 48
+    assert _classify_holmes_silicon_cohort("holmes-cs-aus-491.reviz.ai2.in", "holmes") == "A"
+    assert _classify_holmes_silicon_cohort("holmes-cs-aus-553.reviz.ai2.in", "holmes") == "B"
+    assert _classify_holmes_silicon_cohort("jupiter-cs-aus-221.reviz.ai2.in", "jupiter") is None
+
+    assert _check_ib_xmit_wait_supported("holmes-cs-aus-488.reviz.ai2.in", {}, ["ib:mlx5_0:port_xmit_wait"]) is False
+    by_k_sat = {f"ib:mlx5_{i}:port_xmit_wait": pd.DataFrame({"value": [4_294_967_295, 4_294_967_295]}) for i in range(8)}
+    assert _check_ib_xmit_wait_supported("holmes-cs-aus-530.reviz.ai2.in", by_k_sat, list(by_k_sat.keys())) is False
+    # Partial saturation (1 of 8 ports already dead at 0xFFFFFFFF) -> False
+    by_k_partial = {
+        f"ib:mlx5_{i}:port_xmit_wait": pd.DataFrame({"value": [4_294_967_295 if i == 0 else 10, 4_294_967_295 if i == 0 else 50]})
+        for i in range(8)
+    }
+    assert _check_ib_xmit_wait_supported("holmes-cs-aus-493.reviz.ai2.in", by_k_partial, list(by_k_partial.keys())) is False
+    # Mid-run saturation (starts < ceiling, saturates to 0xFFFFFFFF mid-run) -> False
+    by_k_mid = {
+        f"ib:mlx5_{i}:port_xmit_wait": pd.DataFrame({"value": [1_000_000, 4_294_967_295 if i == 3 else 2_000_000]})
+        for i in range(8)
+    }
+    assert _check_ib_xmit_wait_supported("holmes-cs-aus-530.reviz.ai2.in", by_k_mid, list(by_k_mid.keys())) is False
+    # Fewer than 8 valid IB ports (e.g. Jupiter) -> False
+    by_k_7 = {f"ib:mlx5_{i}:port_xmit_wait": pd.DataFrame({"value": [0, 100]}) for i in range(7)}
+    assert _check_ib_xmit_wait_supported("jupiter-cs-aus-104.reviz.ai2.in", by_k_7, list(by_k_7.keys())) is False
+    by_k_ok = {f"ib:mlx5_{i}:port_xmit_wait": pd.DataFrame({"value": [0, 100]}) for i in range(8)}
+    assert _check_ib_xmit_wait_supported("holmes-cs-aus-491.reviz.ai2.in", by_k_ok, list(by_k_ok.keys())) is True
+
+    _write_schema_metadata_and_dataset_card(tmp_path, [{"run": "r1"}], [{"run": "r1", "node": "n1"}], "v9-dev")
+    sm = json.loads((tmp_path / "schema_metadata.json").read_text())
+    card = (tmp_path / "DATASET_CARD.md").read_text()
+    assert "GB/s" in sm["tables"]["host_io_20hz"]["columns"]["weka_write_gbps"]["unit"]
+    assert "GB/s" in card and "ReTimer Temp" in card and "holmes_silicon_cohort" in card and "step-370" in card
+    assert "1-second hardware-averaged wall power windows" in card
+
+    # Verify campaign_summary.json & .csv native MFU sync
+    from export_dataset_v9 import write_parquet
+    write_parquet(
+        pd.DataFrame([{"run": "r1", "fp8_mode": "fp8", "steady_mfu_pct": 66.28, "steady_mfu_native_pct": 33.14}]),
+        "runs",
+        tmp_path / "catalog" / "runs.parquet",
+    )
+    sjson = tmp_path / "campaign_summary.json"
+    sjson.write_text(json.dumps([{"run": "r1", "steady_mfu_pct": 66.28, "gpu_w_node": 8487.0}]))
+    sync_campaign_summary_native_mfu(tmp_path, sjson)
+    synced_j = json.loads(sjson.read_text())
+    synced_c = pd.read_csv(tmp_path / "campaign_summary.csv")
+    assert synced_j[0]["steady_mfu_native_pct"] == 33.14
+    assert "steady_mfu_native_pct" in synced_c.columns and np.isclose(synced_c.loc[0, "steady_mfu_native_pct"], 33.14)

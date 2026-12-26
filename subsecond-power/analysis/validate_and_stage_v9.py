@@ -10,6 +10,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -75,8 +76,68 @@ def validate_v9(v9_root: Path) -> dict:
 
     runs = pd.read_parquet(v9_root / "catalog/runs.parquet")
     nodes = pd.read_parquet(v9_root / "catalog/nodes.parquet")
+    assert (v9_root / "catalog/node_runs.parquet").is_file(), "Missing catalog/node_runs.parquet alias!"
+    node_runs = pd.read_parquet(v9_root / "catalog/node_runs.parquet")
+    assert len(node_runs) == len(nodes), "node_runs.parquet row mismatch vs nodes.parquet!"
+    assert (v9_root / "DATASET_CARD.md").is_file(), "Missing DATASET_CARD.md!"
+    assert (v9_root / "schema_metadata.json").is_file(), "Missing schema_metadata.json!"
     assert len(runs) == len(runs_dirs), f"runs.parquet mismatch: {len(runs)} vs {len(runs_dirs)}"
     assert (nodes["rack_id"] != "unknown").all(), f"Unknown rack_id: {nodes[nodes['rack_id'] == 'unknown'][['run', 'node']]}"
+
+    # Verify QA-02 native FP8 MFU column
+    assert "steady_mfu_native_pct" in runs.columns, "Missing steady_mfu_native_pct in runs.parquet!"
+    for _, rr in runs[runs["steady_mfu_pct"].notna()].iterrows():
+        is_fp8 = str(rr["fp8_mode"] or "none").strip().lower() not in ("none", "", "0", "off", "false", "bf16")
+        exp_native = float(rr["steady_mfu_pct"]) * (0.5 if is_fp8 else 1.0)
+        assert np.isclose(float(rr["steady_mfu_native_pct"]), exp_native, rtol=1e-6), (
+            f"{rr['run']}: steady_mfu_native_pct={rr['steady_mfu_native_pct']} != {exp_native}"
+        )
+
+    # Verify QA-04 multi-attempt clock offset scoping & DISC-02/QA-05/06 hardware flags
+    for req_col in ("acpi_frozen_fallback", "bmc_broken", "ib_xmit_wait_supported", "holmes_silicon_cohort"):
+        assert req_col in nodes.columns, f"Missing {req_col} in nodes.parquet!"
+    valid_offsets = nodes["clock_offset_vs_rank0_ms"].dropna()
+    if not valid_offsets.empty:
+        assert (valid_offsets.abs() < 5_000.0).all(), (
+            f"Corrupted multi-attempt clock_offset_vs_rank0_ms:\n"
+            f"{nodes[nodes['clock_offset_vs_rank0_ms'].abs() >= 5_000.0][['run', 'node', 'clock_offset_vs_rank0_ms']]}"
+        )
+    holmes_nodes = nodes[nodes["cluster"] == "holmes"]
+    if not holmes_nodes.empty:
+        assert set(holmes_nodes["holmes_silicon_cohort"].dropna()).issubset({"A", "B"})
+        assert holmes_nodes["holmes_silicon_cohort"].notna().all(), "Missing holmes_silicon_cohort on a Holmes node!"
+    jup_nodes = nodes[nodes["cluster"] == "jupiter"]
+    if not jup_nodes.empty:
+        assert jup_nodes["holmes_silicon_cohort"].isna().all(), "Jupiter nodes must have null holmes_silicon_cohort!"
+    zero_ib_subset = nodes[
+        nodes["node"].isin(
+            {
+                "holmes-cs-aus-488.reviz.ai2.in",
+                "holmes-cs-aus-497.reviz.ai2.in",
+                "holmes-cs-aus-519.reviz.ai2.in",
+                "holmes-cs-aus-544.reviz.ai2.in",
+            }
+        )
+    ]
+    if not zero_ib_subset.empty:
+        assert (~zero_ib_subset["ib_xmit_wait_supported"].astype(bool)).all(), (
+            "Zero-counter IB hosts must have ib_xmit_wait_supported=False!"
+        )
+    if not jup_nodes.empty:
+        assert (~jup_nodes["ib_xmit_wait_supported"].astype(bool)).all(), (
+            "Jupiter hosts (<8 Mellanox IB wait ports) must have ib_xmit_wait_supported=False!"
+        )
+    therm_ib = nodes[nodes["run"] == "v9-thermal-olmoe3-137b-4n"]
+    if not therm_ib.empty:
+        assert (~therm_ib["ib_xmit_wait_supported"].astype(bool)).all(), (
+            "v9-thermal-olmoe3-137b-4n had partial/full 32-bit IB wait saturation on all 4 nodes!"
+        )
+    jup_221 = nodes[(nodes["run"] == "v9-olmo3-32b-jupiter-16n") & (nodes["node"] == "jupiter-cs-aus-221.reviz.ai2.in")]
+    if not jup_221.empty:
+        r221 = jup_221.iloc[0]
+        assert bool(r221["acpi_frozen_fallback"]) is True, "jupiter-221 must trigger acpi_frozen_fallback!"
+        assert r221["wall_power_source"] == "bmc_dcmi_1s", f"Unexpected source on jupiter-221: {r221['wall_power_source']}"
+        assert float(r221["steady_wall_power_mean_w"]) > 7000.0, "jupiter-221 wall power did not fall back to live DCMI!"
 
     # Check enums normalized
     assert set(runs["cluster"].dropna()).issubset({"holmes", "jupiter"}), f"Unnormalized clusters: {set(runs['cluster'])}"
@@ -95,18 +156,33 @@ def validate_v9(v9_root: Path) -> dict:
     for rd in runs_dirs:
         rid = rd.name
         st = pd.read_parquet(rd / "steps.parquet")
+        assert "step_anomaly_flag" in st.columns, f"{rid}: missing step_anomaly_flag in steps.parquet"
         if not st.empty and st["node"].nunique() > 1:
             g = st.groupby(["attempt_id", "step"])["is_steady"].nunique()
             bad_c = g[g > 1]
             assert bad_c.empty, f"{rid}: cross-node is_steady disagreement on {bad_c.index.tolist()[:5]}"
+        if rid == "v9-olmo3-7b-batch-16m-jupiter-2n":
+            s17 = st[st["step"] == 17]
+            assert not s17["is_steady"].any(), "v9-olmo3-7b-batch-16m-jupiter-2n step 17 dip must not be is_steady!"
+            assert s17["step_anomaly_flag"].notna().all(), "step 17 must carry step_anomaly_flag!"
+        if rid == "v9-olmo3-32b-hsdp8-16n":
+            s290 = st[st["step"].between(290, 293)]
+            assert not s290["is_steady"].any(), "hsdp8-16n steps 290-293 stall must not be is_steady!"
+            assert (s290["step_anomaly_flag"] == "async_ckpt_io_stall").all(), "hsdp8-16n 290-293 must flag async_ckpt_io_stall!"
 
-        io = pd.read_parquet(rd / "host_io_20hz.parquet", columns=["nvme_temp_max_c"])
+        io = pd.read_parquet(rd / "host_io_20hz.parquet", columns=["nvme_temp_max_c", "weka_write_gbps", "weka_read_gbps"])
         if not io.empty and io["nvme_temp_max_c"].notna().any():
             mx = float(io["nvme_temp_max_c"].max())
             assert mx < 200.0, f"{rid}: unmasked NVMe temperature sentinel {mx:.1f} C!"
+        for wc in ("weka_write_gbps", "weka_read_gbps"):
+            if not io.empty and io[wc].notna().any():
+                mx_w = float(io[wc].max())
+                assert mx_w <= 100.0, f"{rid}: unmasked {wc} crash spike {mx_w:.1f} GB/s!"
 
         w5 = pd.read_parquet(rd / "node_wall_power_5s.parquet", columns=["node", "t_wall_ns", "t_rel_s"])
-        b5 = pd.read_parquet(rd / "node_bmc_sensors_5s.parquet", columns=["node", "t_wall_ns", "t_rel_s"])
+        b5 = pd.read_parquet(rd / "node_bmc_sensors_5s.parquet", columns=["node", "t_wall_ns", "t_rel_s", "sensor"])
+        if not b5.empty:
+            assert not (b5["sensor"] == "Retimer Temp").any(), f"{rid}: unnormalized 'Retimer Temp' in node_bmc_sensors_5s!"
         if not w5.empty and not b5.empty:
             b5_u = b5.drop_duplicates(["node", "t_wall_ns"])
             m = w5.merge(b5_u, on=["node", "t_wall_ns"], suffixes=("_w", "_b"))
@@ -122,8 +198,9 @@ def validate_v9(v9_root: Path) -> dict:
 
     # Wall power / RAPL / Other invariants on healthy-BMC nodes
     healthy_bmc = nodes[
-        (~nodes["node"].isin(KNOWN_BROKEN_BMC_NODES))
+        (~nodes["bmc_broken"].astype(bool))
         & (nodes["wall_power_source"] != "bmc_dcmi_frozen")
+        & (nodes["wall_power_source"] != "acpi_frozen")
         & (nodes["wall_power_source"] != "none")
     ]
     if not healthy_bmc.empty:
@@ -142,6 +219,34 @@ def validate_v9(v9_root: Path) -> dict:
     return {"n_runs": len(runs_dirs), "total_parquet_mb": round(total_mb, 2), "tables": table_stats}
 
 
+def sync_campaign_summary_native_mfu(v9_root: Path, summary_json_path: Path) -> None:
+    """Ensure campaign_summary.json and campaign_summary.csv include steady_mfu_native_pct."""
+    runs = pd.read_parquet(v9_root / "catalog/runs.parquet", columns=["run", "steady_mfu_native_pct"])
+    native_map = {
+        str(r["run"]): (round(float(r["steady_mfu_native_pct"]), 2) if pd.notna(r["steady_mfu_native_pct"]) else None)
+        for _, r in runs.iterrows()
+    }
+    rows = json.loads(summary_json_path.read_text())
+    synced_rows = []
+    for row in rows:
+        new_row: dict = {}
+        inserted = False
+        val = native_map.get(str(row.get("run")))
+        for k, v in row.items():
+            new_row[k] = v
+            if k == "steady_mfu_pct":
+                new_row["steady_mfu_native_pct"] = val
+                inserted = True
+        if not inserted:
+            new_row["steady_mfu_native_pct"] = val
+        synced_rows.append(new_row)
+    summary_json_path.write_text(json.dumps(synced_rows, indent=2))
+    csv_path = summary_json_path.with_suffix(".csv")
+    df_csv = pd.DataFrame(synced_rows)
+    assert "steady_mfu_native_pct" in df_csv.columns
+    df_csv.to_csv(csv_path, index=False)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("v9_root", type=Path)
@@ -154,6 +259,7 @@ def main():
     subprocess.check_call(
         [sys.executable, str(analysis_dir / "analyze_v9_campaign.py"), str(args.v9_root), str(out_summary)]
     )
+    sync_campaign_summary_native_mfu(args.v9_root, out_summary)
 
 
 if __name__ == "__main__":

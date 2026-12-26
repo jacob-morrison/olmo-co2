@@ -52,6 +52,37 @@ BOXCAR_SHIFT_NS = 15_000_000  # 15 ms shift to center the 20-25 ms NVML boxcar (
 NODE_GRID_DT_NS = 20_000_000  # exact 50 Hz (20.00 ms) synchronized node grid
 RAPL_MAX_ENERGY_J = 262143.328850  # exact max_energy_range_uj / 1e6 on both Holmes & Jupiter
 DCMI_CARRYOVER_GUARD_NS = 60_000_000_000  # 60 s Holmes BMC DCMI update cadence carryover guard
+WEKA_MAX_SANE_GBPS = 100.0  # 800 Gbps storage NIC line-rate ceiling (decimal GB/s = bytes/ns)
+IB_XMIT_WAIT_SAT_32BIT = 4_294_967_295  # Mellanox 32-bit saturating sysfs port_xmit_wait ceiling
+
+ZERO_IB_XMIT_WAIT_NODES = frozenset(
+    {
+        "holmes-cs-aus-488.reviz.ai2.in",
+        "holmes-cs-aus-497.reviz.ai2.in",
+        "holmes-cs-aus-519.reviz.ai2.in",
+        "holmes-cs-aus-544.reviz.ai2.in",
+    }
+)
+
+# Verified physical node -> silicon cohort map across all 48 Holmes B300 nodes:
+#   "A" = Low-HBM (~769 W dense HBM, +34 MHz SM clock, warmer HBM/higher fan & wall power)
+#   "B" = High-HBM (~970 W dense HBM, -40 MHz SM clock, cooler HBM/lower fan & wall power)
+HOLMES_SILICON_COHORT_MAP: dict[str, str] = {
+    **{
+        f"holmes-cs-aus-{n}.reviz.ai2.in": "A"
+        for n in (
+            488, 489, 491, 492, 493, 494, 496, 503, 505, 506, 508, 510, 517,
+            522, 526, 528, 531, 536, 538, 543, 544, 546, 549, 551, 552, 556,
+        )
+    },
+    **{
+        f"holmes-cs-aus-{n}.reviz.ai2.in": "B"
+        for n in (
+            485, 490, 495, 497, 498, 499, 501, 511, 512, 519, 520,
+            524, 525, 527, 530, 533, 535, 537, 545, 547, 548, 553,
+        )
+    },
+}
 
 INT = "Int64"
 FLOAT64 = "float64"
@@ -130,6 +161,7 @@ SCHEMAS: dict[str, dict[str, str]] = {
         "steady_step_med_s": FLOAT64,
         "steady_tps_per_gpu": FLOAT64,
         "steady_mfu_pct": FLOAT64,
+        "steady_mfu_native_pct": FLOAT64,
         "steady_node_power_mean_w": FLOAT64,
         "steady_gpu_power_mean_w": FLOAT64,
         "steady_hbm_power_share_pct": FLOAT64,
@@ -178,7 +210,11 @@ SCHEMAS: dict[str, dict[str, str]] = {
         "steady_other_node_power_mean_w": FLOAT64,
         "steady_gpu_to_wall_ratio": FLOAT64,
         "wall_power_source": STR,
+        "acpi_frozen_fallback": BOOL,
         "bmc_dcmi_ok_pct": FLOAT64,
+        "bmc_broken": BOOL,
+        "ib_xmit_wait_supported": BOOL,
+        "holmes_silicon_cohort": STR,
         "steady_inlet_temp_c": FLOAT64,
         "steady_fan_rpm_mean": FLOAT64,
         "steady_mem_used_gib_max": FLOAT64,
@@ -209,6 +245,7 @@ SCHEMAS: dict[str, dict[str, str]] = {
         "is_profiler_step": BOOL,
         "is_outlier_step": BOOL,
         "is_fr_drain_step": BOOL,
+        "step_anomaly_flag": STR,
         "ce_loss": FLOAT64,
         "z_loss": FLOAT64,
         "grad_norm": FLOAT64,
@@ -582,6 +619,393 @@ def normalize_architecture(
     return "dense"
 
 
+def _classify_holmes_silicon_cohort(
+    raw_node: str,
+    cluster: str,
+    gpus_meta: list[dict[str, Any]] | None = None,
+    steady_hbm_w: float = np.nan,
+    steady_gpu_w: float = np.nan,
+) -> str | None:
+    if normalize_cluster(cluster, raw_node) != "holmes":
+        return None
+    if raw_node in HOLMES_SILICON_COHORT_MAP:
+        return HOLMES_SILICON_COHORT_MAP[raw_node]
+    if np.isfinite(steady_gpu_w) and steady_gpu_w > 7800.0 and np.isfinite(steady_hbm_w):
+        return "B" if steady_hbm_w >= 860.0 else "A"
+    for g in gpus_meta or []:
+        s = str(g.get("serial") or "")
+        if len(s) >= 7 and s[3:7].isdigit():
+            wk, yy = int(s[3:5]), int(s[5:7])
+            return "B" if (yy >= 26 or (yy == 25 and wk >= 51)) else "A"
+    return "A"
+
+
+def _compute_native_mfu_pct(steady_mfu_pct: float, fp8_mode: str) -> float:
+    if steady_mfu_pct is None or not np.isfinite(steady_mfu_pct):
+        return np.nan
+    mode = str(fp8_mode or "none").strip().lower()
+    is_fp8 = mode not in ("none", "", "0", "off", "false", "bf16")
+    return float(steady_mfu_pct) * (0.5 if is_fp8 else 1.0)
+
+
+def _normalize_bmc_sensor_name(sname: str) -> str:
+    clean = str(sname or "unknown").strip()
+    if clean.lower() == "retimer temp":
+        return "ReTimer Temp"
+    return clean or "unknown"
+
+
+def _resolve_wall_power_channel(
+    wall_acpi: np.ndarray,
+    wall_dcmi: np.ndarray,
+    active_mask: np.ndarray | None = None,
+) -> tuple[np.ndarray, str, bool]:
+    """
+    Select primary whole-node wall power channel with automatic frozen-ACPI -> 1 s DCMI fallback.
+    Returns (wall_power_w, wall_power_source, acpi_frozen_fallback).
+    """
+    n = len(wall_acpi)
+    has_acpi = bool(np.isfinite(wall_acpi).any())
+    has_dcmi = bool(np.isfinite(wall_dcmi).any())
+
+    act = active_mask if (active_mask is not None and len(active_mask) == n) else np.ones(n, dtype=bool)
+    acpi_act = wall_acpi[act & np.isfinite(wall_acpi)]
+    if len(acpi_act) < 5:
+        acpi_act = wall_acpi[np.isfinite(wall_acpi)]
+    dcmi_act = wall_dcmi[act & np.isfinite(wall_dcmi)]
+    if len(dcmi_act) < 5:
+        dcmi_act = wall_dcmi[np.isfinite(wall_dcmi)]
+
+    acpi_frozen = bool(
+        has_acpi
+        and len(acpi_act) >= 5
+        and (len(np.unique(np.round(acpi_act, 2))) <= 2 or float(np.std(acpi_act)) < 1.0)
+    )
+    dcmi_live = bool(
+        has_dcmi
+        and len(dcmi_act) >= 5
+        and len(np.unique(np.round(dcmi_act, 2))) > 2
+        and float(np.std(dcmi_act)) >= 1.0
+    )
+
+    if acpi_frozen:
+        if dcmi_live:
+            tr_frac = float(np.mean(np.abs(np.diff(dcmi_act)) >= 1.0)) if len(dcmi_act) >= 2 else 1.0
+            src = "bmc_dcmi_1s" if tr_frac > 0.25 else "bmc_dcmi_60s"
+            return wall_dcmi.astype(np.float64, copy=True), src, True
+        return np.full(n, np.nan, dtype=np.float64), "acpi_frozen", False
+
+    dcmi_valid = wall_dcmi[np.isfinite(wall_dcmi)]
+    dcmi_frozen = bool(
+        has_dcmi
+        and not has_acpi
+        and len(dcmi_valid) >= 60
+        and float(np.max(dcmi_valid) - np.min(dcmi_valid)) < 1.0
+    )
+    if dcmi_frozen:
+        return np.full(n, np.nan, dtype=np.float64), "bmc_dcmi_frozen", False
+
+    wall_power = np.where(np.isfinite(wall_acpi), wall_acpi, wall_dcmi).astype(np.float64)
+    wall_source = "acpi_1s" if has_acpi else ("bmc_dcmi_60s" if has_dcmi else "none")
+    return wall_power, wall_source, False
+
+
+def _counter_delta_frac_10hz(tm: np.ndarray, counter_ns: np.ndarray) -> np.ndarray:
+    """
+    Differentiate ~10 Hz NVML cumulative violation-time counters polled at 20 Hz without
+    the 2x clip(0,1) halving artifact caused by alternating 0 / ~100 ms counter increments.
+    """
+    n = len(tm)
+    frac = np.full(n, np.nan, dtype=np.float64)
+    if n < 2 or not np.isfinite(counter_ns).any():
+        return frac
+    last_idx = 0
+    while last_idx < n and not np.isfinite(counter_ns[last_idx]):
+        last_idx += 1
+    if last_idx >= n - 1:
+        return frac
+    for i in range(last_idx + 1, n):
+        if not np.isfinite(counter_ns[i]):
+            continue
+        dv = float(counter_ns[i] - counter_ns[last_idx])
+        dt = float(tm[i] - tm[last_idx])
+        if dt <= 0:
+            continue
+        if dv > 0:
+            val = float(np.clip(dv / dt, 0.0, 1.0))
+            frac[last_idx + 1 : i + 1] = val
+            last_idx = i
+        elif dt >= 150_000_000:
+            frac[last_idx + 1 : i + 1] = 0.0
+            last_idx = i
+    if last_idx < n - 1 and np.isfinite(counter_ns[last_idx]):
+        rem_end = n - 1
+        while rem_end > last_idx and not np.isfinite(counter_ns[rem_end]):
+            rem_end -= 1
+        if rem_end > last_idx and float(tm[rem_end] - tm[last_idx]) > 0:
+            dv_r = max(0.0, float(counter_ns[rem_end] - counter_ns[last_idx]))
+            dt_r = float(tm[rem_end] - tm[last_idx])
+            if dv_r == 0.0 and dt_r < 150_000_000 and last_idx > 0 and np.isfinite(frac[last_idx]):
+                frac[last_idx + 1 : rem_end + 1] = frac[last_idx]
+            else:
+                frac[last_idx + 1 : rem_end + 1] = float(np.clip(dv_r / dt_r, 0.0, 1.0))
+    return frac
+
+
+def _compute_throttle_fractions(mdf: pd.DataFrame, tm: np.ndarray) -> dict[str, np.ndarray]:
+    """
+    Compute 20 Hz GPU throttle duty fractions primarily from NVML ``clock_event_reasons``
+    bitmasks (avoiding the 20 Hz vs 10 Hz counter halving bug), with 10 Hz-aware counter
+    differentiation for policies without bitmasks or rows missing ``clock_event_reasons``.
+    """
+    n = len(mdf)
+    has_cer = "clock_event_reasons" in mdf.columns and mdf["clock_event_reasons"].notna().any()
+    if has_cer:
+        cer_s = pd.to_numeric(mdf["clock_event_reasons"], errors="coerce")
+        cer_valid = cer_s.notna().to_numpy(bool)
+        cer_int = cer_s.fillna(0).to_numpy(np.int64)
+    else:
+        cer_valid = np.zeros(n, dtype=bool)
+        cer_int = np.zeros(n, dtype=np.int64)
+
+    specs = (
+        ("throttle_power_ns", "throttle_power_frac", 0x0004),
+        ("throttle_thermal_ns", "throttle_thermal_frac", 0x0060),
+        ("throttle_board_limit_ns", "throttle_board_limit_frac", None),
+        ("throttle_reliability_ns", "throttle_reliability_frac", None),
+        ("throttle_hw_power_brake_ns", "throttle_hw_power_brake_frac", 0x0080),
+        ("throttle_hw_thermal_ns", "throttle_hw_thermal_frac", 0x0040),
+        ("throttle_sw_thermal_ns", "throttle_sw_thermal_frac", 0x0020),
+    )
+    out: dict[str, np.ndarray] = {}
+    for src_c, dst_c, bitmask in specs:
+        cnt_frac = (
+            _counter_delta_frac_10hz(tm, mdf[src_c].to_numpy(np.float64))
+            if (src_c in mdf.columns and n >= 2)
+            else np.full(n, np.nan, dtype=np.float64)
+        )
+        if bitmask is not None and cer_valid.any():
+            bit_frac = np.where((cer_int & bitmask) != 0, 1.0, 0.0)
+            out[dst_c] = np.where(cer_valid, bit_frac, cnt_frac)
+        else:
+            out[dst_c] = cnt_frac
+    return out
+
+
+def _mask_weka_procio_rates(
+    rates: dict[str, pd.Series],
+    train_num_pids: pd.Series | None,
+    max_gbps: float = WEKA_MAX_SANE_GBPS,
+) -> dict[str, pd.Series]:
+    """Mask non-physical /proc/<pid>/io spikes when train_num_pids drops or rate > max_gbps."""
+    idx = next(iter(rates.values())).index
+    pid_drop = (
+        (pd.to_numeric(train_num_pids, errors="coerce").diff() < 0).reindex(idx).fillna(False)
+        if train_num_pids is not None
+        else pd.Series(False, index=idx)
+    )
+    w_raw = rates["weka_write_gbps"]
+    r_raw = rates["weka_read_gbps"]
+    w_spike = w_raw.fillna(0.0) > max_gbps
+    r_spike = r_raw.fillna(0.0) > max_gbps
+    crash_tick = pid_drop | w_spike | r_spike
+
+    out = dict(rates)
+    out["weka_write_gbps"] = w_raw.mask(pid_drop | w_spike, np.nan)
+    out["weka_read_gbps"] = r_raw.mask(pid_drop | r_spike, np.nan)
+    if "weka_wchar_gbps" in out:
+        out["weka_wchar_gbps"] = out["weka_wchar_gbps"].mask(
+            crash_tick | (out["weka_wchar_gbps"].fillna(0.0) > 500.0), np.nan
+        )
+    if "weka_rchar_gbps" in out:
+        out["weka_rchar_gbps"] = out["weka_rchar_gbps"].mask(
+            crash_tick | (out["weka_rchar_gbps"].fillna(0.0) > 500.0), np.nan
+        )
+    return out
+
+
+def _compute_clock_offsets_ms(
+    host_tls: dict[str, dict[int, list[dict[str, Any]]]],
+    r0_raw_node: str,
+) -> dict[str, float]:
+    """Scope train_start clock_sync rounds by attempt_id so restarts never overwrite attempt 1."""
+    cs_by_host: dict[str, dict[tuple[int, int], int]] = {}
+    for raw_node, tls in host_tls.items():
+        if not tls:
+            continue
+        min_r = min(tls.keys())
+        rows = sorted(tls[min_r], key=lambda r: int(r["host_mono_ns"]))
+        att = 0
+        cmap: dict[tuple[int, int], int] = {}
+        for rec in rows:
+            ev = rec.get("event")
+            if ev == "train_start":
+                att += 1
+            elif ev == "clock_sync" and rec.get("label") == "train_start" and rec.get("round") is not None:
+                cmap[(max(1, att), int(rec["round"]))] = int(rec["host_wall_ns"])
+        cs_by_host[raw_node] = cmap
+
+    r0_cs = cs_by_host.get(r0_raw_node, {})
+    offsets: dict[str, float] = {r0_raw_node: 0.0}
+    for raw_node, cmap in cs_by_host.items():
+        if raw_node == r0_raw_node:
+            continue
+        diffs_att1 = [(w - r0_cs[(a, rnd)]) / 1e6 for (a, rnd), w in cmap.items() if a == 1 and (a, rnd) in r0_cs]
+        diffs_use = diffs_att1 or [(w - r0_cs[k]) / 1e6 for k, w in cmap.items() if k in r0_cs]
+        offsets[raw_node] = float(np.median(diffs_use)) if diffs_use else np.nan
+    return offsets
+
+
+def _check_ib_xmit_wait_supported(
+    raw_node: str,
+    by_key: dict[str, pd.DataFrame],
+    ib_wait_keys: list[str],
+) -> bool:
+    """Return True iff >=8 active IB ports exist and zero ports hit 32-bit 0xFFFFFFFF saturation."""
+    if raw_node in ZERO_IB_XMIT_WAIT_NODES:
+        return False
+    if not ib_wait_keys:
+        return False
+    n_valid_ports = 0
+    for k in ib_wait_keys:
+        g = by_key.get(k)
+        if g is None or g.empty:
+            continue
+        vals = g["value"].to_numpy(np.float64)
+        finite = vals[np.isfinite(vals)]
+        if len(finite) == 0:
+            continue
+        n_valid_ports += 1
+        if float(finite.max()) >= IB_XMIT_WAIT_SAT_32BIT:
+            return False
+    return n_valid_ports >= 8
+
+
+def _apply_steady_consensus_and_anomalies(
+    host_steps_pre: dict[str, pd.DataFrame],
+    host_phases_min_r: dict[str, pd.DataFrame],
+    global_ck_steps: set[int],
+    is_calib_run: bool,
+) -> None:
+    """
+    Exclude pre-checkpoint stage dips and >2.5x async-ckpt / runtime stalls, populate
+    ``step_anomaly_flag``, and enforce strict cross-node ``is_steady`` consensus.
+    """
+    for df_s in host_steps_pre.values():
+        if not df_s.empty and "step_anomaly_flag" not in df_s.columns:
+            df_s["step_anomaly_flag"] = None
+
+    if is_calib_run:
+        return
+
+    ckpt_stage_steps: set[tuple[int, int]] = set()
+    ckpt_spans_by_host: dict[str, list[tuple[int, int, int]]] = defaultdict(list)
+    for raw_node, ph_df in host_phases_min_r.items():
+        if ph_df.empty:
+            continue
+        st_sub = ph_df[ph_df["phase"].isin(["ckpt_stage", "ckpt_direct"]) & (ph_df["dur_ms"] >= 500.0)]
+        for _, r in st_sub.iterrows():
+            ckpt_stage_steps.add((int(r["attempt_id"]), int(r["step"])))
+        sp_sub = ph_df[ph_df["phase"].isin(["ckpt_total", "ckpt_stage", "ckpt_direct"])]
+        for _, r in sp_sub.iterrows():
+            ckpt_spans_by_host[raw_node].append((int(r["attempt_id"]), int(r["start_mono_ns"]), int(r["end_mono_ns"])))
+
+    pre_ck_steps = {c - 1 for c in global_ck_steps}
+    base_durs = [
+        float(r["dur_s"])
+        for df_s in host_steps_pre.values()
+        if not df_s.empty
+        for _, r in df_s.iterrows()
+        if bool(r["is_steady"])
+        and (int(r["attempt_id"]), int(r["step"])) not in ckpt_stage_steps
+        and np.isfinite(r["dur_s"])
+    ]
+    if not base_durs:
+        base_durs = [
+            float(d)
+            for df_s in host_steps_pre.values()
+            if not df_s.empty
+            for d in df_s.loc[df_s["is_steady"], "dur_s"].tolist()
+            if np.isfinite(d)
+        ]
+
+    if len(base_durs) >= 3:
+        med_dur = float(np.median(base_durs))
+        outlier_thresh = max(med_dur * 1.15, med_dur + 0.25)
+        extreme_thresh = med_dur * 2.5
+        pre_ck_thresh = max(med_dur * 1.05, med_dur + 1.0)
+
+        for raw_node, df_s in host_steps_pre.items():
+            if df_s.empty:
+                continue
+            spans = ckpt_spans_by_host.get(raw_node, [])
+            flags = list(df_s["step_anomaly_flag"])
+            steady = df_s["is_steady"].to_numpy(bool).copy()
+            outlier = df_s["is_outlier_step"].to_numpy(bool).copy()
+
+            for idx_r, r in enumerate(df_s.to_dict(orient="records")):
+                att = int(r["attempt_id"])
+                s = int(r["step"])
+                dur = float(r["dur_s"]) if pd.notna(r["dur_s"]) else np.nan
+                if not np.isfinite(dur):
+                    continue
+                is_ck = bool(r["is_checkpoint_step"])
+                is_ev = bool(r["is_eval_step"])
+                is_pr = bool(r["is_profiler_step"])
+                sm_ns = int(r["start_mono_ns"])
+                em_ns = int(r["end_mono_ns"])
+                overlaps_ckpt = any(a == att and em_ns >= s0 and sm_ns <= s1 for a, s0, s1 in spans)
+
+                if dur > extreme_thresh and not is_ev and not is_pr and (steady[idx_r] or overlaps_ckpt):
+                    if not is_ck:
+                        steady[idx_r] = False
+                        outlier[idx_r] = True
+                        flags[idx_r] = "async_ckpt_io_stall" if overlaps_ckpt else "extreme_stall_gt2p5x"
+                elif (
+                    not is_ck
+                    and not is_ev
+                    and not is_pr
+                    and ((att, s) in ckpt_stage_steps or s in pre_ck_steps)
+                    and (dur > pre_ck_thresh or ((att, s) in ckpt_stage_steps and dur > med_dur + 2.0))
+                ):
+                    steady[idx_r] = False
+                    outlier[idx_r] = True
+                    flags[idx_r] = "pre_ckpt_dip"
+                elif steady[idx_r] and dur > outlier_thresh:
+                    steady[idx_r] = False
+                    outlier[idx_r] = True
+                    flags[idx_r] = "dur_outlier"
+
+            df_s["is_steady"] = steady
+            df_s["is_outlier_step"] = outlier
+            df_s["step_anomaly_flag"] = flags
+
+    # Cross-node consensus for is_steady and step_anomaly_flag
+    flag_priority = {"async_ckpt_io_stall": 4, "extreme_stall_gt2p5x": 3, "pre_ckpt_dip": 2, "dur_outlier": 1}
+    step_consensus: dict[tuple[int, int], bool] = {}
+    flag_consensus: dict[tuple[int, int], str | None] = {}
+    out_consensus: dict[tuple[int, int], bool] = {}
+    for df_s in host_steps_pre.values():
+        if df_s.empty:
+            continue
+        for att, s, st_ok, is_out, flg in zip(
+            df_s["attempt_id"], df_s["step"], df_s["is_steady"], df_s["is_outlier_step"], df_s["step_anomaly_flag"]
+        ):
+            k = (int(att), int(s))
+            step_consensus[k] = step_consensus.get(k, True) and bool(st_ok)
+            out_consensus[k] = out_consensus.get(k, False) or bool(is_out)
+            cur_f = flag_consensus.get(k)
+            if flg is not None and flag_priority.get(str(flg), 0) > flag_priority.get(str(cur_f or ""), 0):
+                flag_consensus[k] = str(flg)
+    for df_s in host_steps_pre.values():
+        if df_s.empty:
+            continue
+        keys = [(int(att), int(s)) for att, s in zip(df_s["attempt_id"], df_s["step"])]
+        df_s["is_steady"] = [bool(step_consensus.get(k, False)) for k in keys]
+        df_s["is_outlier_step"] = [bool(out_consensus.get(k, False)) for k in keys]
+        df_s["step_anomaly_flag"] = [flag_consensus.get(k) for k in keys]
+
+
 def load_rack_map(path: Path) -> dict[str, dict[str, str]]:
     df = pd.read_csv(path)
     out = {}
@@ -916,10 +1340,13 @@ def _build_host_metrics_25hz(
     rack_id: str,
     host_dir: Path,
     t0_mono_ns: int,
+    raw_node: str = "",
 ) -> pd.DataFrame:
     df = read_chunks(host_dir, "host")
     if df.empty:
-        return pd.DataFrame()
+        empty = pd.DataFrame()
+        empty.attrs["ib_xmit_wait_supported"] = (raw_node or node) not in ZERO_IB_XMIT_WAIT_NODES
+        return empty
 
     ticks = df.groupby("t_mono_ns", as_index=False)["t_wall_ns"].first().sort_values("t_mono_ns")
     idx = pd.Index(ticks["t_mono_ns"].to_numpy(np.int64), name="t_mono_ns")
@@ -1012,6 +1439,7 @@ def _build_host_metrics_25hz(
     res["node"] = node
     res["rack_id"] = rack_id
     res["t_rel_s"] = (res["t_mono_ns"] - t0_mono_ns) / 1e9
+    res.attrs["ib_xmit_wait_supported"] = _check_ib_xmit_wait_supported(raw_node or node, by_key, ib_wait_k)
     return res
 
 
@@ -1051,15 +1479,22 @@ def _build_host_io_20hz(
         s = s[~s.index.duplicated(keep="last")]
         return s.reindex(idx)
 
-    res["weka_write_gbps"] = _rate_exact("procio:write_bytes")
-    res["weka_wchar_gbps"] = _rate_exact("procio:wchar")
-    res["weka_read_gbps"] = _rate_exact("procio:read_bytes")
-    res["weka_rchar_gbps"] = _rate_exact("procio:rchar")
+    raw_weka = {
+        "weka_write_gbps": _rate_exact("procio:write_bytes"),
+        "weka_wchar_gbps": _rate_exact("procio:wchar"),
+        "weka_read_gbps": _rate_exact("procio:read_bytes"),
+        "weka_rchar_gbps": _rate_exact("procio:rchar"),
+    }
     g_pids = by_key.get("procio:num_pids")
+    pids_s: pd.Series | None = None
     if g_pids is not None and not g_pids.empty:
         s = pd.Series(g_pids["value"].to_numpy(np.int64), index=g_pids["t_mono_ns"].to_numpy(np.int64))
         s = s[~s.index.duplicated(keep="last")]
-        res["train_num_pids"] = s.reindex(idx)
+        pids_s = s.reindex(idx)
+        res["train_num_pids"] = pids_s
+    clean_weka = _mask_weka_procio_rates(raw_weka, pids_s)
+    for wc, ws in clean_weka.items():
+        res[wc] = ws
 
     res_df = res.reset_index().sort_values("t_mono_ns")
 
@@ -1276,21 +1711,13 @@ def _build_wall_power_and_bmc_5s(
 
     wall_dcmi = _extract_single("oe__power__bmc_dcmi_power_watts")
     wall_acpi = _extract_single("oe__power__acpi_power_watts")
-    has_acpi = bool(np.isfinite(wall_acpi).any())
-    has_dcmi = bool(np.isfinite(wall_dcmi).any())
-    dcmi_valid_vals = wall_dcmi[np.isfinite(wall_dcmi)]
-    dcmi_frozen = bool(
-        has_dcmi
-        and not has_acpi
-        and len(dcmi_valid_vals) >= 60
-        and float(np.max(dcmi_valid_vals) - np.min(dcmi_valid_vals)) < 1.0
-    )
-    if dcmi_frozen:
-        wall_power = np.full(n, np.nan, dtype=np.float64)
-        wall_source = "bmc_dcmi_frozen"
+    if not steps_node_df.empty and steps_node_df["start_mono_ns"].notna().any():
+        active_mask = (t_mono_ns >= int(steps_node_df["start_mono_ns"].min())) & (
+            t_mono_ns <= int(steps_node_df["end_mono_ns"].max())
+        )
     else:
-        wall_power = np.where(np.isfinite(wall_acpi), wall_acpi, wall_dcmi)
-        wall_source = "acpi_1s" if has_acpi else ("bmc_dcmi_60s" if has_dcmi else "none")
+        active_mask = np.ones(n, dtype=bool)
+    wall_power, wall_source, acpi_frozen_fallback = _resolve_wall_power_channel(wall_acpi, wall_dcmi, active_mask)
 
     dcmi_ok_f = _extract_single("oe__power__bmc_collect_success", lambda m: m.get("command") == "dcmi")
     sdr_ok_f = _extract_single("oe__power__bmc_collect_success", lambda m: m.get("command") == "sdr")
@@ -1405,7 +1832,7 @@ def _build_wall_power_and_bmc_5s(
     ):
         for item in metrics.get(metric_name) or []:
             lbl = item.get("metric") or {}
-            sname = str(lbl.get("sensor") or "unknown")
+            sname = _normalize_bmc_sensor_name(str(lbl.get("sensor") or "unknown"))
             s_arr = np.full(n, np.nan, dtype=np.float64)
             for pair in item.get("values") or []:
                 ts_i = int(round(float(pair[0])))
@@ -1435,7 +1862,10 @@ def _build_wall_power_and_bmc_5s(
                         "value": val,
                     }
                 )
-            bucket[sname] = s_arr
+            if sname in bucket:
+                bucket[sname] = np.where(np.isfinite(s_arr), s_arr, bucket[sname])
+            else:
+                bucket[sname] = s_arr
 
     inlet_temp = temp_by_sensor.get("Inlet Temp", np.full(n, np.nan))
     system_temp = temp_by_sensor.get("System Temp", np.full(n, np.nan))
@@ -1509,6 +1939,7 @@ def _build_wall_power_and_bmc_5s(
         "present": True,
         "rows": n,
         "wall_power_source": wall_source,
+        "acpi_frozen_fallback": acpi_frozen_fallback,
         "bmc_dcmi_ok_pct": dcmi_ok_pct,
         "n_temp_sensors": len(temp_by_sensor),
         "n_fan_sensors": len(fan_by_sensor),
@@ -1641,7 +2072,6 @@ def export_run(
     host_meta: dict[str, dict[str, Any]] = {}
     host_tls: dict[str, dict[int, list[dict[str, Any]]]] = {}
     host_t0: dict[str, tuple[int, int]] = {}
-    clock_sync_by_host: dict[str, list[dict[str, Any]]] = {}
     train_start_meta: dict[str, Any] = {}
     global_ck_steps: set[int] = set()
     global_eval_steps: set[int] = set()
@@ -1657,24 +2087,12 @@ def export_run(
         host_t0[raw_node] = (int(t0_rec["host_mono_ns"]), int(t0_rec["host_wall_ns"]))
         if min_r == 0:
             train_start_meta = dict(t0_rec)
-        cs = [r for r in tls[min_r] if r.get("event") == "clock_sync" and r.get("label") == "train_start"]
-        clock_sync_by_host[raw_node] = cs
         S_h = _safe_step_table(h)
         global_ck_steps.update(S_h["ck_steps"])
         global_eval_steps.update(S_h.get("eval_steps", set()))
 
     r0_raw_node = next((n for n, tls in host_tls.items() if 0 in tls), hosts[0].name)
-    r0_cs = {int(r["round"]): int(r["host_wall_ns"]) for r in clock_sync_by_host.get(r0_raw_node, [])}
-    node_offsets_ms: dict[str, float] = {r0_raw_node: 0.0}
-    for raw_node, cs_list in clock_sync_by_host.items():
-        if raw_node == r0_raw_node:
-            continue
-        diffs = [
-            (int(r["host_wall_ns"]) - r0_cs[int(r["round"])]) / 1e6
-            for r in cs_list
-            if int(r["round"]) in r0_cs
-        ]
-        node_offsets_ms[raw_node] = float(np.median(diffs)) if diffs else np.nan
+    node_offsets_ms = _compute_clock_offsets_ms(host_tls, r0_raw_node)
 
     # Detect profiler steps (warmup + active) and exclude post-profiler step too!
     prof_dir = raw_run_dir / "checkpoints" / "profiler"
@@ -1835,6 +2253,7 @@ def export_run(
                         "is_profiler_step": is_prof,
                         "is_outlier_step": False,
                         "is_fr_drain_step": is_fr,
+                        "step_anomaly_flag": None,
                         "ce_loss": rm.get("ce_loss"),
                         "z_loss": rm.get("z_loss"),
                         "grad_norm": rm.get("grad_norm"),
@@ -1848,40 +2267,8 @@ def export_run(
 
     phases_rows_total = phases_sink.close()
 
-    # Cross-node outlier detection + strict cross-node is_steady consensus!
-    if not is_calib_run:
-        all_cand_durs = [
-            float(d)
-            for df_s in host_steps_pre.values()
-            if not df_s.empty
-            for d in df_s.loc[df_s["is_steady"], "dur_s"].tolist()
-            if np.isfinite(d)
-        ]
-        if len(all_cand_durs) >= 5:
-            med_dur = float(np.median(all_cand_durs))
-            outlier_thresh = max(med_dur * 1.15, med_dur + 0.25)
-            for df_s in host_steps_pre.values():
-                if df_s.empty:
-                    continue
-                out_mask = df_s["is_steady"] & (df_s["dur_s"] > outlier_thresh)
-                df_s.loc[out_mask, "is_outlier_step"] = True
-                df_s.loc[out_mask, "is_steady"] = False
-
-        # Step (attempt_id, step) is steady ONLY if ALL hosts observing it mark it steady
-        step_consensus: dict[tuple[int, int], bool] = {}
-        for df_s in host_steps_pre.values():
-            if df_s.empty:
-                continue
-            for att, s, st_ok in zip(df_s["attempt_id"], df_s["step"], df_s["is_steady"]):
-                k = (int(att), int(s))
-                step_consensus[k] = step_consensus.get(k, True) and bool(st_ok)
-        for df_s in host_steps_pre.values():
-            if df_s.empty:
-                continue
-            df_s["is_steady"] = [
-                bool(step_consensus.get((int(att), int(s)), False))
-                for att, s in zip(df_s["attempt_id"], df_s["step"])
-            ]
+    # Cross-node outlier / pre-ckpt / async-ckpt stall detection + strict is_steady consensus!
+    _apply_steady_consensus_and_anomalies(host_steps_pre, host_phases_min_r, global_ck_steps, is_calib_run)
 
     # ------------------------------------------------------------------
     # Pass 2 (streaming): process heavy per-node telemetry one host at a time
@@ -2036,24 +2423,8 @@ def export_run(
                         else np.nan,
                     }
                 )
-                dt_ns = np.diff(tm.astype(np.float64))
-                for src_c, dst_c in (
-                    ("throttle_power_ns", "throttle_power_frac"),
-                    ("throttle_thermal_ns", "throttle_thermal_frac"),
-                    ("throttle_board_limit_ns", "throttle_board_limit_frac"),
-                    ("throttle_reliability_ns", "throttle_reliability_frac"),
-                    ("throttle_hw_power_brake_ns", "throttle_hw_power_brake_frac"),
-                    ("throttle_hw_thermal_ns", "throttle_hw_thermal_frac"),
-                    ("throttle_sw_thermal_ns", "throttle_sw_thermal_frac"),
-                ):
-                    if src_c in mdf.columns and len(mdf) >= 2:
-                        dv = np.diff(mdf[src_c].to_numpy(np.float64))
-                        frac = np.full(len(mdf), np.nan)
-                        valid = dt_ns > 0
-                        frac[1:] = np.where(valid, np.clip(dv / np.where(valid, dt_ns, 1.0), 0.0, 1.0), np.nan)
-                        t20[dst_c] = frac
-                    else:
-                        t20[dst_c] = np.nan
+                for dst_c, arr in _compute_throttle_fractions(mdf, tm).items():
+                    t20[dst_c] = arr
 
                 if not e_df.empty:
                     t20 = pd.merge_asof(
@@ -2191,7 +2562,8 @@ def export_run(
             run_dur_candidates.append((g_end - g_start) / 1e9)
 
         # Host tables
-        h25 = _build_host_metrics_25hz(run_id, pub_node, rack_id, h, t0_mono)
+        h25 = _build_host_metrics_25hz(run_id, pub_node, rack_id, h, t0_mono, raw_node=raw_node)
+        ib_wait_supported = bool(h25.attrs.get("ib_xmit_wait_supported", raw_node not in ZERO_IB_XMIT_WAIT_NODES))
         sinks["host_metrics_25hz"].write_df(h25)
         h20 = _build_host_io_20hz(run_id, pub_node, rack_id, h, t0_mono)
         sinks["host_io_20hz"].write_df(h20)
@@ -2252,8 +2624,9 @@ def export_run(
         node_inlet_mean = np.nan
         node_fan_mean = np.nan
         wall_src = str(radar_qa.get("wall_power_source") or "none")
+        acpi_frozen_fallback = bool(radar_qa.get("acpi_frozen_fallback", False))
         dcmi_ok_pct = float(radar_qa["bmc_dcmi_ok_pct"]) if radar_qa.get("bmc_dcmi_ok_pct") is not None else np.nan
-        if wall_src not in ("none", "bmc_dcmi_frozen"):
+        if wall_src not in ("none", "bmc_dcmi_frozen", "acpi_frozen"):
             wall_sources.add(wall_src)
 
         if not steady_st.empty:
@@ -2328,6 +2701,13 @@ def export_run(
         else:
             node_p_mean, hbm_mean, ib_gb_per_step = np.nan, np.nan, 0.0
 
+        bmc_broken = bool(
+            wall_src in ("bmc_dcmi_frozen", "acpi_frozen", "none")
+            or (not steady_st.empty and not np.isfinite(node_wall_mean))
+        )
+        holmes_cohort = _classify_holmes_silicon_cohort(
+            raw_node, rinfo["cluster"], gpus_meta=gpus_meta, steady_hbm_w=hbm_mean, steady_gpu_w=node_p_mean
+        )
         pp_stages_str = ",".join(str(s) for s in sorted(host_pp_stages[raw_node])) if host_pp_stages[raw_node] else "0"
         node_catalog_rows.append(
             {
@@ -2357,7 +2737,11 @@ def export_run(
                 "steady_other_node_power_mean_w": node_other_mean,
                 "steady_gpu_to_wall_ratio": node_gpu_to_wall,
                 "wall_power_source": wall_src,
+                "acpi_frozen_fallback": acpi_frozen_fallback,
                 "bmc_dcmi_ok_pct": dcmi_ok_pct,
+                "bmc_broken": bmc_broken,
+                "ib_xmit_wait_supported": ib_wait_supported,
+                "holmes_silicon_cohort": holmes_cohort,
                 "steady_inlet_temp_c": node_inlet_mean,
                 "steady_fan_rpm_mean": node_fan_mean,
                 "steady_mem_used_gib_max": gpu_mem_max_gib if gpu_mem_max_gib > 0 else np.nan,
@@ -2460,6 +2844,7 @@ def export_run(
     )
     ac_budget = float(train_start_meta["ac_budget"]) if train_start_meta.get("ac_budget") is not None else np.nan
     steady_mfu_pct = float(np.mean(steady_mfu_vals)) if steady_mfu_vals else np.nan
+    steady_mfu_native_pct = _compute_native_mfu_pct(steady_mfu_pct, fp8_mode)
 
     mean_wall_p = float(np.mean(steady_wall_powers)) if steady_wall_powers else np.nan
     # Combined SE across healthy nodes (quadrature of node SEs / N, or cross-node SE if single tick)
@@ -2540,6 +2925,7 @@ def export_run(
         "steady_step_med_s": med_step_s,
         "steady_tps_per_gpu": tps_per_gpu,
         "steady_mfu_pct": steady_mfu_pct,
+        "steady_mfu_native_pct": steady_mfu_native_pct,
         "steady_node_power_mean_w": mean_node_p,
         "steady_gpu_power_mean_w": mean_gpu_p,
         "steady_hbm_power_share_pct": hbm_share_pct,
@@ -2630,6 +3016,104 @@ def _export_run_worker(job: tuple[str, Path, Path, dict[str, dict[str, str]], st
     )
 
 
+def _write_schema_metadata_and_dataset_card(
+    out_root: Path,
+    run_rows: list[dict[str, Any]],
+    node_rows: list[dict[str, Any]],
+    dataset_version: str,
+) -> None:
+    """Emit machine-readable schema_metadata.json and human-readable DATASET_CARD.md."""
+    col_units: dict[str, str] = {
+        "ib_tx_gbps": "GB/s (decimal gigabytes/s = 1e9 bytes/s = bytes/ns = 8 Gbps)",
+        "ib_rx_gbps": "GB/s (decimal gigabytes/s = 1e9 bytes/s = bytes/ns = 8 Gbps)",
+        "net_tx_gbps": "GB/s (decimal gigabytes/s = 1e9 bytes/s = bytes/ns = 8 Gbps)",
+        "net_rx_gbps": "GB/s (decimal gigabytes/s = 1e9 bytes/s = bytes/ns = 8 Gbps)",
+        "disk_read_gbps": "GB/s (decimal gigabytes/s = 1e9 bytes/s = bytes/ns = 8 Gbps)",
+        "disk_write_gbps": "GB/s (decimal gigabytes/s = 1e9 bytes/s = bytes/ns = 8 Gbps)",
+        "weka_write_gbps": "GB/s (decimal gigabytes/s = 1e9 bytes/s = bytes/ns = 8 Gbps; /proc/<pid>/io spikes >100 GB/s or on PID-exit masked)",
+        "weka_wchar_gbps": "GB/s (decimal gigabytes/s = 1e9 bytes/s = bytes/ns = 8 Gbps; userspace write() syscall rate)",
+        "weka_read_gbps": "GB/s (decimal gigabytes/s = 1e9 bytes/s = bytes/ns = 8 Gbps; /proc/<pid>/io spikes >100 GB/s or on PID-exit masked)",
+        "weka_rchar_gbps": "GB/s (decimal gigabytes/s = 1e9 bytes/s = bytes/ns = 8 Gbps; userspace read() syscall rate)",
+        "steady_mfu_pct": "% (BF16-equivalent Model FLOPs Utilization against GPU BF16 dense tensor peak)",
+        "steady_mfu_native_pct": "% (Native-precision MFU: 0.5 * steady_mfu_pct when fp8_mode != 'none', else steady_mfu_pct)",
+        "throttle_power_frac": "fraction [0,1] (20 Hz SW power-cap duty from (clock_event_reasons & 0x0004) != 0)",
+        "acpi_frozen_fallback": "bool (True when frozen 1 s ACPI wall meter automatically fell back to live 1 s BMC DCMI)",
+        "bmc_broken": "bool (True on node-runs where BMC wall power was offline/frozen and masked to NaN)",
+        "ib_xmit_wait_supported": "bool (True iff >=8 IB ports exist and zero ports hit 32-bit 0xFFFFFFFF saturation start-to-finish)",
+        "holmes_silicon_cohort": "enum {'A','B'} on Holmes B300 ('A'=Low-HBM/+34 MHz, 'B'=High-HBM/-40 MHz); null on Jupiter H100",
+        "step_anomaly_flag": "nullable enum {'pre_ckpt_dip','async_ckpt_io_stall','extreme_stall_gt2p5x','dur_outlier'}",
+    }
+    tables_meta: dict[str, Any] = {}
+    for tname, cols in SCHEMAS.items():
+        tables_meta[tname] = {
+            "columns": {
+                c: {
+                    "dtype": dt,
+                    "unit": col_units.get(
+                        c,
+                        "GB/s (decimal gigabytes/s = 1e9 bytes/s = 8 Gbps)"
+                        if c.endswith("_gbps")
+                        else ("W" if c.endswith("_w") else ("ns" if c.endswith("_ns") else "")),
+                    ),
+                }
+                for c, dt in cols.items()
+            }
+        }
+    schema_meta = {
+        "dataset_version": dataset_version,
+        "n_runs": len(run_rows),
+        "n_node_runs": len(node_rows),
+        "catalog_aliases": {
+            "runs": "catalog/runs.parquet",
+            "nodes": "catalog/nodes.parquet",
+            "node_runs": "catalog/node_runs.parquet",
+        },
+        "unit_conventions": {
+            "*_gbps_columns": (
+                "IMPORTANT: All *_gbps columns (ib_{tx,rx}_gbps, net_{tx,rx}_gbps, disk_{read,write}_gbps, "
+                "weka_{write,wchar,read,rchar}_gbps) store DECIMAL GIGABYTES PER SECOND (GB/s = bytes / ns = 10^9 B/s = 8 Gbps). "
+                "Column names are preserved for backward compatibility with downstream analysis scripts."
+            ),
+            "mfu_columns": (
+                "steady_mfu_pct reports BF16-equivalent MFU (6N FLOPs/tok divided by BF16 dense peak). "
+                "steady_mfu_native_pct divides by native hardware tensor peak (0.5x steady_mfu_pct on FP8 runs)."
+            ),
+            "throttle_power_frac": (
+                "Derived directly from 20 Hz NVML (clock_event_reasons & 0x0004) != 0 SW power-cap bitmask."
+            ),
+        },
+        "tables": tables_meta,
+    }
+    (out_root / "schema_metadata.json").write_text(json.dumps(schema_meta, indent=2))
+
+    card = f"""# OLMo Sub-Second Training Power & Systems Telemetry Dataset (`{dataset_version}`)
+
+Unified Parquet v2 (`version="2.6"`, `zstd` level 6) release spanning **{len(run_rows)} runs** and **{len(node_rows)} node-runs** across **Holmes (NVIDIA B300 SXM6 AC, 1,100 W cap, 288 GB HBM3e)** and **Jupiter (NVIDIA H100 SXM5, 700 W cap, 80 GB HBM3)**.
+
+## Critical Schema, Unit & Provenance Notes
+
+1. **`*_gbps` Columns Store Decimal GB/s (`10^9` Bytes/s = `8 Gbps`) (`QA-03a`):**
+   All throughput columns ending in `_gbps` (`ib_tx_gbps`, `ib_rx_gbps`, `net_tx_gbps`, `net_rx_gbps`, `disk_read_gbps`, `disk_write_gbps`, `weka_write_gbps`, `weka_wchar_gbps`, `weka_read_gbps`, `weka_rchar_gbps`) are computed as `bytes / nanoseconds` = **decimal Gigabytes per second (`GB/s`, `10^9 B/s`)**, NOT gigabits per second (`1 GB/s = 8 Gbps`). Column names are retained so downstream scripts remain backward-compatible; see `schema_metadata.json`.
+2. **Weka `/proc/<pid>/io` Crash-Exit Spike Masking (`QA-03b`):**
+   In `host_io_20hz.parquet`, non-physical multi-PID counter spikes (`> 100.0 GB/s`, exceeding 800 Gbps NIC line rate, or ticks where `train_num_pids` drops during `SIGKILL` / `OOM` teardown such as `v9-olmo3-32b-fault-8n` and `v9-qwen35-397b-a17b-16n-oom-archive`) are masked to `NaN`.
+3. **Power-Cap Throttling Duty (`throttle_power_frac`, `QA-01`):**
+   In `gpu_telemetry_20hz.parquet`, `throttle_power_frac` (and thermal/brake throttle indicators) are computed directly from the 20 Hz NVML `clock_event_reasons` bitmask (`0x0004` SW power cap, `0x0020` SW thermal, `0x0040` HW thermal, `0x0080` HW power brake), avoiding the 20 Hz poll vs. 10 Hz violation-counter `clip(0, 1)` halving artifact.
+4. **BF16-Equivalent vs. Native FP8 MFU (`QA-02`):**
+   `catalog/runs.parquet` provides both `steady_mfu_pct` (BF16-equivalent work throughput relative to GPU BF16 peak) and `steady_mfu_native_pct` (utilization relative to native precision peak, `0.5 * steady_mfu_pct` when `fp8_mode != 'none'`).
+5. **Wall-Power Provenance, Frozen Jupiter ACPI Fallback, & Holmes 60 s ZOH Behavior (`QA-05/07`):**
+   - **Jupiter 1 s Hardware-Window Cadence & Frozen-ACPI Fallback:** Jupiter's `"acpi_1s"` and `"bmc_dcmi_1s"` channels report **1-second hardware-averaged wall power windows polled every ~5.0–5.35 s** via `radar_5s.json` (not continuous 1 Hz traces). On `jupiter-cs-aus-221.reviz.ai2.in` (`v9-olmo3-32b-jupiter-16n`), the 1 s onboard `acpi_power_watts` register is frozen flat at `2,931 W` (`0` transitions) while 1 s `bmc_dcmi_power_watts` is 100% live (`~9.0 kW`). The exporter automatically detects frozen `wall_acpi` (`nunique <= 2` or `std < 1.0 W` when `wall_dcmi` is live), falls back `wall_power_w` to `wall_power_dcmi_w`, sets `wall_power_source = "bmc_dcmi_1s"`, and records `acpi_frozen_fallback = True` in `catalog/nodes.parquet` (aliased at `catalog/node_runs.parquet`).
+   - **Holmes 60 s ZOH `other_node_power_w` Subtraction Caveat:** On Holmes (`wall_power_source = "bmc_dcmi_60s"`), BMC DCMI holds a ~1 s instantaneous power snapshot for 60 s (zero-order hold), whereas `gpu_sum_power_5s_w` and `host_rapl_power_w` integrate exact 5 s intervals (`t_read_wall_ns`). Consequently, instantaneous 5 s `other_node_power_w = wall_power_w - gpu_sum_power_5s_w - host_rapl_power_w` exhibits ZOH subtraction transients (down to `-4.9 kW` immediately after sharp load rises). Only average Holmes `other_node_power_w` over `>= 60 s` steady windows (enforced automatically in `catalog/` via `DCMI_CARRYOVER_GUARD_NS = 60 s`).
+   - **BMC Sensor Casing & Timestamps:** Jupiter `Retimer Temp` is normalized to `ReTimer Temp` in `node_bmc_sensors_5s.parquet`. Use `t_mono_ns` / `t_read_wall_ns` / `t_rel_s` on `node_wall_power_5s.parquet` (zero collector-scrape drift), and use NTP-synced `t_wall_ns` (`~+-9 ms`) for cross-node waveform alignment (`clock_offset_vs_rank0_ms` in `nodes.parquet` is scoped by `attempt_id` to prevent multi-attempt restart overwrite on `v9-olmo3-32b-fault-8n`, `QA-04`).
+6. **Hardware Health, IB Counter Saturation, Silicon Cohorts, & Run Tail Notes (`DISC-02`, `QA-05/06`, `RQ2-05`, `RQ3-06`):**
+   - `bmc_broken` (`catalog/nodes.parquet` & `catalog/node_runs.parquet`): Flags node-runs with offline/frozen BMCs masked to `NaN` across 5 physical Holmes hosts (`holmes-cs-aus-{{497,506,526,533,548}}`; note `holmes-cs-aus-506` recovered mid-campaign and has `bmc_broken = False` on healthy runs).
+   - `ib_xmit_wait_supported`: Strict all-port unsaturated flag (`True` iff `>= 8` IB ports are present and **zero** ports reach the 32-bit Mellanox sysfs `port_xmit_wait` ceiling `0xFFFFFFFF = 4,294,967,295` at start or mid-run; `False` on `holmes-cs-aus-{{488,497,519,544}}`, any node with partial `1-7` saturated ports or mid-run saturation, and Jupiter H100 hosts). Restrict quantitative `ib_xmit_wait_per_s` regressions to `ib_xmit_wait_supported == True` node-runs.
+   - `holmes_silicon_cohort` (`"A"` vs `"B"`): Classifies all physical Holmes B300 nodes into bimodal manufacturing subpopulations (`"A"`: ~769 W dense HBM, `+34 MHz` SM clock, warmer HBM / `+83 W` wall residual; `"B"`: ~970 W dense HBM, `-40 MHz` SM clock, cooler HBM / `-123 W` wall residual; `null` on Jupiter H100).
+   - `step_anomaly_flag` (`steps.parquet`): Flags excluded steady-edge anomalies (`"pre_ckpt_dip"` on pre-checkpoint staging dips such as `v9-olmo3-7b-batch-16m-jupiter-2n` step 17 `7.76 s` dip; `"async_ckpt_io_stall"` on `>2.5x` median async checkpoint Weka serialization stalls such as `v9-olmo3-32b-hsdp8-16n` steps `290-293` `233 s` stall; `"extreme_stall_gt2p5x"` and `"dur_outlier"`).
+   - **`v9-olmoe3-296b-ep8-16n` Tail Note:** Completed 368-369 steady training steps cleanly, followed by an aborted step-370 power burst at `t_rel_s ~ 4,110 s` and a `543 s` post-training wall-power tail before job termination (all excluded from `is_steady`).
+"""
+    (out_root / "DATASET_CARD.md").write_text(card)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out_root", type=Path)
@@ -2718,11 +3202,17 @@ def main():
         node_rows.extend(nrs)
 
     cat_dir = args.out_root / "catalog"
+    nodes_df = pd.DataFrame(node_rows)
     write_parquet(pd.DataFrame(run_rows), "runs", cat_dir / "runs.parquet")
-    write_parquet(pd.DataFrame(node_rows), "nodes", cat_dir / "nodes.parquet")
+    write_parquet(nodes_df, "nodes", cat_dir / "nodes.parquet")
+    shutil.copy2(cat_dir / "nodes.parquet", cat_dir / "node_runs.parquet")
     if not args.anonymize:
         shutil.copy2(args.rack_map, args.out_root / "cluster_rack_map.csv")
-    print(f"\nWrote catalog/runs.parquet ({len(run_rows)} runs) and catalog/nodes.parquet ({len(node_rows)} node-runs).")
+    _write_schema_metadata_and_dataset_card(args.out_root, run_rows, node_rows, args.dataset_version)
+    print(
+        f"\nWrote catalog/runs.parquet ({len(run_rows)} runs), catalog/nodes.parquet + node_runs.parquet "
+        f"({len(node_rows)} node-runs), schema_metadata.json, and DATASET_CARD.md."
+    )
 
 
 if __name__ == "__main__":
