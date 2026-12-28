@@ -300,8 +300,11 @@ def test_steady_edge_anomalies_pre_ckpt_dip_and_async_stall():
 
 
 def test_hardware_flags_cohorts_ib_xmit_wait_and_metadata_docs(tmp_path: Path):
-    assert len(HOLMES_SILICON_COHORT_MAP) == 48
+    assert len(HOLMES_SILICON_COHORT_MAP) >= 53
     assert _classify_holmes_silicon_cohort("holmes-cs-aus-491.reviz.ai2.in", "holmes") == "A"
+    assert _classify_holmes_silicon_cohort("holmes-cs-aus-502.reviz.ai2.in", "holmes") == "A"
+    assert _classify_holmes_silicon_cohort("holmes-cs-aus-509.reviz.ai2.in", "holmes") == "A"
+    assert _classify_holmes_silicon_cohort("holmes-cs-aus-541.reviz.ai2.in", "holmes") == "B"
     assert _classify_holmes_silicon_cohort("holmes-cs-aus-553.reviz.ai2.in", "holmes") == "B"
     assert _classify_holmes_silicon_cohort("jupiter-cs-aus-221.reviz.ai2.in", "jupiter") is None
 
@@ -347,3 +350,65 @@ def test_hardware_flags_cohorts_ib_xmit_wait_and_metadata_docs(tmp_path: Path):
     synced_c = pd.read_csv(tmp_path / "campaign_summary.csv")
     assert synced_j[0]["steady_mfu_native_pct"] == 33.14
     assert "steady_mfu_native_pct" in synced_c.columns and np.isclose(synced_c.loc[0, "steady_mfu_native_pct"], 33.14)
+
+
+def test_rlvr_steady_outliers_and_active_phase_overlay():
+    from export_dataset_v9 import _assign_active_phase
+
+    # Stochastic RLVR rollout durations (110s..165s, +35% over median 122s) stay is_steady=True
+    # while a >2.5x (>305s) extreme stall is still flagged.
+    durs = [120.0, 122.0, 118.0, 158.0, 164.0, 121.0, 340.0]
+    rows = []
+    t = 100_000_000_000
+    for idx, d in enumerate(durs, start=6):
+        sm = t
+        em = sm + int(d * 1e9)
+        t = em + 10_000_000
+        rows.append(
+            {
+                "attempt_id": 1,
+                "step": idx,
+                "start_mono_ns": sm,
+                "end_mono_ns": em,
+                "dur_s": d,
+                "is_steady": True,
+                "is_checkpoint_step": False,
+                "is_eval_step": False,
+                "is_profiler_step": False,
+                "is_outlier_step": False,
+            }
+        )
+    host_steps = {"n0": pd.DataFrame(rows)}
+    _apply_steady_consensus_and_anomalies(
+        host_steps, {"n0": pd.DataFrame()}, global_ck_steps=set(), is_calib_run=False, is_rlvr_run=True
+    )
+    df = host_steps["n0"].set_index("step")
+    assert bool(df.loc[9, "is_steady"]) is True  # 158s stochastic rollout kept!
+    assert bool(df.loc[10, "is_steady"]) is True  # 164s stochastic rollout kept!
+    assert bool(df.loc[12, "is_steady"]) is False  # 340s >2.5x stall excluded!
+    assert df.loc[12, "step_anomaly_flag"] == "extreme_stall_gt2p5x"
+
+    # Verify RLVR sub-phase overlay on _assign_active_phase
+    steps_df = pd.DataFrame(
+        [
+            {
+                "step": 1,
+                "start_mono_ns": 1000,
+                "end_mono_ns": 2000,
+                "optim_start_mono_ns": np.nan,
+                "is_profiler_step": False,
+            }
+        ]
+    )
+    phases_df = pd.DataFrame(
+        [
+            {"phase": "init_weight_sync", "start_mono_ns": 500, "end_mono_ns": 900, "dur_ms": 0.0004, "label": None},
+            {"phase": "rollout_gen", "start_mono_ns": 1000, "end_mono_ns": 1500, "dur_ms": 0.0005, "label": None},
+            {"phase": "grpo_train_step", "start_mono_ns": 1501, "end_mono_ns": 1900, "dur_ms": 0.0004, "label": None},
+            {"phase": "weight_sync", "start_mono_ns": 1901, "end_mono_ns": 2000, "dur_ms": 0.0001, "label": None},
+        ]
+    )
+    grid = np.array([700, 1200, 1700, 1950, 2500], dtype=np.int64)
+    st_arr, ph_arr = _assign_active_phase(grid, steps_df, phases_df, t0_mono_ns=0)
+    assert list(ph_arr) == ["init_weight_sync", "rollout_gen", "grpo_train_step", "weight_sync", "idle"]
+    assert list(st_arr) == [0, 1, 1, 1, -1]

@@ -166,6 +166,14 @@ def _analyze_run(root: Path, run_row: pd.Series, run_nodes: pd.DataFrame) -> dic
         "num_racks": len(set(run_nodes["rack_id"].astype(str))),
         "racks": str(run_row["racks"]),
         "architecture": str(run_row["architecture"]),
+        "workload_stage": (
+            str(run_row["workload_stage"])
+            if pd.notna(run_row.get("workload_stage"))
+            else ("calibration" if str(run_row["architecture"]) == "calibration" else "pretrain")
+        ),
+        "pretrained_init": (
+            bool(run_row["pretrained_init"]) if pd.notna(run_row.get("pretrained_init")) else False
+        ),
         "model_family": str(run_row["model_family"]),
         "total_params_b": round(float(run_row["total_params"]) / 1e9, 2) if pd.notna(run_row["total_params"]) else None,
         "active_params_b": round(float(run_row["active_params"]) / 1e9, 2) if pd.notna(run_row["active_params"]) else None,

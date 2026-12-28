@@ -71,15 +71,15 @@ HOLMES_SILICON_COHORT_MAP: dict[str, str] = {
     **{
         f"holmes-cs-aus-{n}.reviz.ai2.in": "A"
         for n in (
-            488, 489, 491, 492, 493, 494, 496, 503, 505, 506, 508, 510, 517,
-            522, 526, 528, 531, 536, 538, 543, 544, 546, 549, 551, 552, 556,
+            487, 488, 489, 491, 492, 493, 494, 496, 500, 502, 503, 505, 506, 508, 509,
+            510, 517, 522, 526, 528, 531, 534, 536, 538, 543, 544, 546, 549, 550, 551, 552, 556,
         )
     },
     **{
         f"holmes-cs-aus-{n}.reviz.ai2.in": "B"
         for n in (
             485, 490, 495, 497, 498, 499, 501, 511, 512, 519, 520,
-            524, 525, 527, 530, 533, 535, 537, 545, 547, 548, 553,
+            523, 524, 525, 527, 530, 533, 535, 537, 541, 545, 547, 548, 553,
         )
     },
 }
@@ -112,6 +112,8 @@ SCHEMAS: dict[str, dict[str, str]] = {
         "schema_version": INT,
         "model_family": STR,
         "architecture": STR,
+        "workload_stage": STR,
+        "pretrained_init": BOOL,
         "total_params": INT,
         "active_params": INT,
         "d_model": INT,
@@ -886,6 +888,7 @@ def _apply_steady_consensus_and_anomalies(
     host_phases_min_r: dict[str, pd.DataFrame],
     global_ck_steps: set[int],
     is_calib_run: bool,
+    is_rlvr_run: bool = False,
 ) -> None:
     """
     Exclude pre-checkpoint stage dips and >2.5x async-ckpt / runtime stalls, populate
@@ -971,7 +974,7 @@ def _apply_steady_consensus_and_anomalies(
                     steady[idx_r] = False
                     outlier[idx_r] = True
                     flags[idx_r] = "pre_ckpt_dip"
-                elif steady[idx_r] and dur > outlier_thresh:
+                elif not is_rlvr_run and steady[idx_r] and dur > outlier_thresh:
                     steady[idx_r] = False
                     outlier[idx_r] = True
                     flags[idx_r] = "dur_outlier"
@@ -1249,6 +1252,8 @@ def _extract_phases(
                     ("checkpoint/save_async_duration_s", "ckpt_save_async_s"),
                 ):
                     val = m.get(src_k)
+                    if val is None:
+                        val = rec.get(dst_k)
                     if isinstance(val, (int, float)) and np.isfinite(val):
                         cur[dst_k] = float(val)
                 continue
@@ -1632,6 +1637,14 @@ def _assign_active_phase(
             phase_arr[(grid >= a) & (grid <= b)] = str(r["label"])
 
         for pname, label, min_ms in (
+            ("init_weight_sync", "init_weight_sync", 0.0),
+            ("rollout_gen", "rollout_gen", 0.0),
+            ("offload", "offload", 0.0),
+            ("trainer_onload", "trainer_onload", 0.0),
+            ("ref_logprob", "ref_logprob", 0.0),
+            ("policy_logprob", "policy_logprob", 0.0),
+            ("grpo_train_step", "grpo_train_step", 0.0),
+            ("weight_sync", "weight_sync", 0.0),
             ("eval", "eval", 0.0),
             ("ckpt_stage", "ckpt_stall", 0.0),
             ("ckpt_direct", "ckpt_stall", 0.0),
@@ -2060,7 +2073,7 @@ def export_run(
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     anon = anonymizer or Anonymizer(enabled=False)
     tdir = raw_run_dir / "telemetry"
-    hosts = sorted(p for p in tdir.iterdir() if p.is_dir())
+    hosts = sorted(p for p in tdir.iterdir() if p.is_dir() and not p.name.startswith("."))
     assert hosts, f"No host dirs found in {tdir}"
 
     out_run = out_root / "runs" / run_id
@@ -2109,9 +2122,35 @@ def export_run(
 
     max_steps_cfg = int(train_start_meta.get("max_steps") or 0)
     gbs_tokens = int(train_start_meta.get("global_batch_tokens") or 0)
-    world_size = int(train_start_meta.get("world_size") or (8 * len(hosts)))
+    world_size = max(int(train_start_meta.get("world_size") or 0), 8 * len(hosts))
     telemetry_mode = str(train_start_meta.get("telemetry_mode") or "tier1")
     is_calib_run = str(train_start_meta.get("model_family") or "") == "calibration_staircase"
+    raw_ws = str(train_start_meta.get("workload_stage") or "").strip().lower()
+    if is_calib_run:
+        workload_stage = "calibration"
+    elif raw_ws in ("pretrain", "sft", "rlvr", "calibration"):
+        workload_stage = raw_ws
+    elif "rlvr" in run_id.lower():
+        workload_stage = "rlvr"
+    elif "sft" in run_id.lower():
+        workload_stage = "sft"
+    else:
+        workload_stage = "pretrain"
+    is_rlvr_run = workload_stage == "rlvr"
+    pretrained_init = bool(train_start_meta.get("pretrained_init", False) or workload_stage in ("sft", "rlvr"))
+
+    rlvr_events_df = (
+        pd.read_parquet(raw_run_dir / "events_rank0.parquet")
+        if is_rlvr_run and (raw_run_dir / "events_rank0.parquet").is_file()
+        else pd.DataFrame()
+    )
+    rlvr_step_tokens_by_1idx: dict[int, float] = {}
+    if is_rlvr_run and (raw_run_dir / "steps_rank0.parquet").is_file():
+        rlvr_st_df = pd.read_parquet(raw_run_dir / "steps_rank0.parquet")
+        if "step" in rlvr_st_df.columns and "total_tokens" in rlvr_st_df.columns:
+            for _, r_st in rlvr_st_df.iterrows():
+                if pd.notna(r_st["step"]) and pd.notna(r_st["total_tokens"]):
+                    rlvr_step_tokens_by_1idx[int(r_st["step"]) + 1] = float(r_st["total_tokens"])
 
     # Extract rank-0 step metrics globally
     rank0_metrics_global: dict[tuple[int, int], dict[str, float]] = {}
@@ -2160,6 +2199,49 @@ def export_run(
         phases_df, _sm, data_load_wait, pp_stages = _extract_phases(
             run_id, pub_node, rack_id, tls, t0_mono, mono_to_wall
         )
+        if not rlvr_events_df.empty:
+            rlvr_ph_rows: list[dict[str, Any]] = []
+            for _, ev_r in rlvr_events_df.iterrows():
+                ev_step_raw = int(ev_r["step"]) if pd.notna(ev_r.get("step")) else 0
+                step_1idx = ev_step_raw + 1 if ev_step_raw >= 0 else 0
+                sw = int(ev_r["start_wall_ns"])
+                ew = int(ev_r["end_wall_ns"])
+                if min_r == 0 and pd.notna(ev_r.get("start_mono_ns")) and pd.notna(ev_r.get("end_mono_ns")):
+                    sm = int(ev_r["start_mono_ns"])
+                    em = int(ev_r["end_mono_ns"])
+                else:
+                    sm = sw - mono_to_wall
+                    em = ew - mono_to_wall
+                if em >= sm:
+                    rlvr_ph_rows.append(
+                        {
+                            "run": run_id,
+                            "node": pub_node,
+                            "rack_id": rack_id,
+                            "rank": min_r,
+                            "attempt_id": 1,
+                            "step": step_1idx,
+                            "category": str(ev_r.get("category") or "rlvr"),
+                            "phase": str(ev_r["phase"]),
+                            "clock_domain": "host",
+                            "start_mono_ns": sm,
+                            "end_mono_ns": em,
+                            "start_wall_ns": sw,
+                            "end_wall_ns": ew,
+                            "start_rel_s": (sm - t0_mono) / 1e9,
+                            "dur_ms": (em - sm) / 1e6,
+                            "microbatch": None,
+                            "pp_stage": None,
+                            "part": None,
+                            "label": None,
+                        }
+                    )
+            if rlvr_ph_rows:
+                phases_df = (
+                    pd.concat([phases_df, pd.DataFrame(rlvr_ph_rows)], ignore_index=True)
+                    .sort_values(["rank", "start_mono_ns", "phase"], kind="stable")
+                    .reset_index(drop=True)
+                )
         phases_sink.write_df(phases_df)
         host_pp_stages[raw_node] = pp_stages
         pp_str = ",".join(str(s) for s in sorted(pp_stages)) if pp_stages else "0"
@@ -2268,7 +2350,9 @@ def export_run(
     phases_rows_total = phases_sink.close()
 
     # Cross-node outlier / pre-ckpt / async-ckpt stall detection + strict is_steady consensus!
-    _apply_steady_consensus_and_anomalies(host_steps_pre, host_phases_min_r, global_ck_steps, is_calib_run)
+    _apply_steady_consensus_and_anomalies(
+        host_steps_pre, host_phases_min_r, global_ck_steps, is_calib_run, is_rlvr_run=is_rlvr_run
+    )
 
     # ------------------------------------------------------------------
     # Pass 2 (streaming): process heavy per-node telemetry one host at a time
@@ -2641,10 +2725,20 @@ def export_run(
             if "device_mfu" in steady_st.columns:
                 steady_mfu_vals.extend(steady_st["device_mfu"].dropna().tolist())
             if raw_node == r0_raw_node:
-                steady_tokens_tot = float(len(steady_st) * gbs_tokens)
+                if rlvr_step_tokens_by_1idx:
+                    steady_tokens_tot = float(
+                        sum(rlvr_step_tokens_by_1idx.get(int(s), float(gbs_tokens)) for s in steady_st["step"])
+                    )
+                else:
+                    steady_tokens_tot = float(len(steady_st) * gbs_tokens)
 
             if not node_p50_df.empty:
-                m50 = _mask_in_blocks(node_p50_df["t_mono_ns"].to_numpy(np.int64), ss_blocks)
+                st_sorted = steady_st.sort_values("start_mono_ns")
+                st_s0 = st_sorted["start_mono_ns"].to_numpy(np.int64)
+                st_s1 = st_sorted["end_mono_ns"].to_numpy(np.int64)
+                p50_ts = node_p50_df["t_mono_ns"].to_numpy(np.int64)
+                p50_idx = np.searchsorted(st_s0, p50_ts, side="right") - 1
+                m50 = (p50_idx >= 0) & (p50_ts <= st_s1[np.maximum(p50_idx, 0)])
                 sub50 = node_p50_df[m50]
                 e50_j = float(sub50["node_gpu_power_w"].sum() * (NODE_GRID_DT_NS / 1e9))
                 steady_p50_energy_tot_j += e50_j
@@ -2782,7 +2876,11 @@ def export_run(
 
     # Run-level catalog row
     med_step_s = float(np.median(steady_step_durs)) if steady_step_durs else np.nan
-    tps_per_gpu = (gbs_tokens / world_size / med_step_s) if (gbs_tokens and world_size and med_step_s > 0) else np.nan
+    med_steady_dur_s = float(np.median(steady_dur_candidates)) if steady_dur_candidates else np.nan
+    if rlvr_step_tokens_by_1idx and steady_tokens_tot > 0 and world_size > 0 and med_steady_dur_s > 0:
+        tps_per_gpu = steady_tokens_tot / world_size / med_steady_dur_s
+    else:
+        tps_per_gpu = (gbs_tokens / world_size / med_step_s) if (gbs_tokens and world_size and med_step_s > 0) else np.nan
     mean_node_p = float(np.mean(steady_node_powers)) if steady_node_powers else np.nan
     mean_gpu_p = mean_node_p / 8.0 if np.isfinite(mean_node_p) else np.nan
     hbm_share_pct = (
@@ -2809,6 +2907,8 @@ def export_run(
         mfl = model_fam.lower()
         if "qwen3_30b_a3b" in mfl or "qwen3-30b-a3b" in mfl:
             num_exp, top_k_val = 128, 8
+        elif "35b_a3b" in mfl or "35b-a3b" in mfl:
+            num_exp, top_k_val = 256, 8
         elif "qwen35_122b" in mfl or "qwen35-122b" in mfl:
             num_exp, top_k_val = 256, 8
         elif "qwen35_397b" in mfl or "qwen35-397b" in mfl:
@@ -2868,6 +2968,8 @@ def export_run(
         "schema_version": int(train_start_meta.get("schema_version") or 6),
         "model_family": model_fam,
         "architecture": arch,
+        "workload_stage": workload_stage,
+        "pretrained_init": pretrained_init,
         "total_params": tot_p,
         "active_params": act_p,
         "d_model": int(train_start_meta["d_model"]) if train_start_meta.get("d_model") else None,
@@ -2948,12 +3050,18 @@ def export_run(
         "notes": notes,
     }
 
+    rlvr_summary = None
+    if is_rlvr_run and (raw_run_dir / "rlvr_phase_summary.json").is_file():
+        rlvr_summary = json.loads((raw_run_dir / "rlvr_phase_summary.json").read_text())
+        shutil.copy2(raw_run_dir / "rlvr_phase_summary.json", out_run / "rlvr_phase_summary.json")
+
     run_json = {
         "dataset_version": dataset_version,
         "anonymized": anon.enabled,
         "summary": run_row,
         "table_rows": table_counts,
         "profiler_traces": copied_traces,
+        "rlvr_phase_summary": rlvr_summary,
         "nodes": node_json_summaries,
     }
     (out_run / "run.json").write_text(json.dumps(run_json, indent=2, default=str))
@@ -2994,6 +3102,10 @@ def _reuse_exported_run(
     rj = json.loads((dst_run / "run.json").read_text())
     rj["dataset_version"] = dataset_version
     rr = prev_runs[rmask].iloc[0].to_dict()
+    if pd.isna(rr.get("workload_stage")) or not rr.get("workload_stage"):
+        rr["workload_stage"] = "calibration" if rr.get("architecture") == "calibration" else "pretrain"
+    if pd.isna(rr.get("pretrained_init")):
+        rr["pretrained_init"] = bool(rr["workload_stage"] in ("sft", "rlvr"))
     if notes:
         rr["notes"] = notes
         rj["summary"]["notes"] = notes
@@ -3042,6 +3154,8 @@ def _write_schema_metadata_and_dataset_card(
         "ib_xmit_wait_supported": "bool (True iff >=8 IB ports exist and zero ports hit 32-bit 0xFFFFFFFF saturation start-to-finish)",
         "holmes_silicon_cohort": "enum {'A','B'} on Holmes B300 ('A'=Low-HBM/+34 MHz, 'B'=High-HBM/-40 MHz); null on Jupiter H100",
         "step_anomaly_flag": "nullable enum {'pre_ckpt_dip','async_ckpt_io_stall','extreme_stall_gt2p5x','dur_outlier'}",
+        "workload_stage": "enum {'pretrain','sft','rlvr','calibration'}",
+        "pretrained_init": "bool (True when initialized from pretrained weights rather than random init)",
     }
     tables_meta: dict[str, Any] = {}
     for tname, cols in SCHEMAS.items():
@@ -3109,7 +3223,10 @@ Unified Parquet v2 (`version="2.6"`, `zstd` level 6) release spanning **{len(run
    - `ib_xmit_wait_supported`: Strict all-port unsaturated flag (`True` iff `>= 8` IB ports are present and **zero** ports reach the 32-bit Mellanox sysfs `port_xmit_wait` ceiling `0xFFFFFFFF = 4,294,967,295` at start or mid-run; `False` on `holmes-cs-aus-{{488,497,519,544}}`, any node with partial `1-7` saturated ports or mid-run saturation, and Jupiter H100 hosts). Restrict quantitative `ib_xmit_wait_per_s` regressions to `ib_xmit_wait_supported == True` node-runs.
    - `holmes_silicon_cohort` (`"A"` vs `"B"`): Classifies all physical Holmes B300 nodes into bimodal manufacturing subpopulations (`"A"`: ~769 W dense HBM, `+34 MHz` SM clock, warmer HBM / `+83 W` wall residual; `"B"`: ~970 W dense HBM, `-40 MHz` SM clock, cooler HBM / `-123 W` wall residual; `null` on Jupiter H100).
    - `step_anomaly_flag` (`steps.parquet`): Flags excluded steady-edge anomalies (`"pre_ckpt_dip"` on pre-checkpoint staging dips such as `v9-olmo3-7b-batch-16m-jupiter-2n` step 17 `7.76 s` dip; `"async_ckpt_io_stall"` on `>2.5x` median async checkpoint Weka serialization stalls such as `v9-olmo3-32b-hsdp8-16n` steps `290-293` `233 s` stall; `"extreme_stall_gt2p5x"` and `"dur_outlier"`).
-   - **`v9-olmoe3-296b-ep8-16n` Tail Note:** Completed 368-369 steady training steps cleanly, followed by an aborted step-370 power burst at `t_rel_s ~ 4,110 s` and a `543 s` post-training wall-power tail before job termination (all excluded from `is_steady`).
+   - **Workload Stages, Pretrained Initialization, & Run Tail Notes:**
+     - `workload_stage` (`catalog/runs.parquet`): Distinguishes `"pretrain"` (40 runs), `"sft"` (2 document-packed 32k Thinking SFT runs on `dolci-think-clean-v2`), `"rlvr"` (2 colocated Miles+SGLang+Megatron GRPO math RLVR runs with sub-phases `init_weight_sync`, `rollout_gen`, `offload`, `trainer_onload`, `ref_logprob`, `policy_logprob`, `grpo_train_step`, `weight_sync` bridged into `phases.parquet` and `active_phase`), and `"calibration"` (2 duty-cycle staircase runs). `pretrained_init` flags runs initialized from pretrained model checkpoints rather than random initialization.
+     - **`v9-olmoe3-296b-ep8-16n` Tail Note:** Completed 368-369 steady training steps cleanly, followed by an aborted step-370 power burst at `t_rel_s ~ 4,110 s` and a `543 s` post-training wall-power tail before job termination (all excluded from `is_steady`).
+     - **`v9-sft-qwen35-35b-a3b-think-4n` & `v9-qwen35-35b-a3b-pretrained-4n` Tail Notes:** Completed `1,752` steps (`84 min`, including completed async checkpoint at step `925`) and `286` steps (`61 min`), respectively, before shared `/weka/oe-training-default` reached `100%` capacity (`ENOSPC` on auxiliary file write); all completed steady steps are unaffected and partial final steps are excluded.
 """
     (out_root / "DATASET_CARD.md").write_text(card)
 
@@ -3183,7 +3300,12 @@ def main():
             if not (args.out_root / "runs" / rid / "steps.parquet").is_file():
                 continue
             nrs = cur_nodes[cur_nodes["run"] == rid].to_dict(orient="records")
-            combined_map[rid] = (cur_rr.to_dict(), nrs)
+            cur_d = cur_rr.to_dict()
+            if pd.isna(cur_d.get("workload_stage")) or not cur_d.get("workload_stage"):
+                cur_d["workload_stage"] = "calibration" if cur_d.get("architecture") == "calibration" else "pretrain"
+            if pd.isna(cur_d.get("pretrained_init")):
+                cur_d["pretrained_init"] = bool(cur_d["workload_stage"] in ("sft", "rlvr"))
+            combined_map[rid] = (cur_d, nrs)
             final_ids.append(rid)
 
     for rid in ordered_ids:
@@ -3206,8 +3328,9 @@ def main():
     write_parquet(pd.DataFrame(run_rows), "runs", cat_dir / "runs.parquet")
     write_parquet(nodes_df, "nodes", cat_dir / "nodes.parquet")
     shutil.copy2(cat_dir / "nodes.parquet", cat_dir / "node_runs.parquet")
-    if not args.anonymize:
-        shutil.copy2(args.rack_map, args.out_root / "cluster_rack_map.csv")
+    dst_rack_map = args.out_root / "cluster_rack_map.csv"
+    if not args.anonymize and args.rack_map.resolve() != dst_rack_map.resolve():
+        shutil.copy2(args.rack_map, dst_rack_map)
     _write_schema_metadata_and_dataset_card(args.out_root, run_rows, node_rows, args.dataset_version)
     print(
         f"\nWrote catalog/runs.parquet ({len(run_rows)} runs), catalog/nodes.parquet + node_runs.parquet "
