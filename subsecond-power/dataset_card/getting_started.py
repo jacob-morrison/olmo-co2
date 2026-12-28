@@ -341,6 +341,7 @@ def maybe_save_demo_plot(
                 seen.add(ph)
                 ax.axvspan(times[i], times[i + 1], color=phase_colors[ph], alpha=0.20, lw=0, label=lbl)
         ax.legend(loc="upper right", ncol=4, fontsize=8, frameon=True)
+    ax.set_ylim(3.0, 21.2)
     ax.set_title(
         "(b) Colocated Post-Training GRPO RLVR Sub-Phase Power Cycling — v9-rlvr-qwen3-8b-2n",
         fontweight="bold",
